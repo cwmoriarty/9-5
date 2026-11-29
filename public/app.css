@@ -59,7 +59,9 @@
 
 /* Calendar column: reuse sunblock's centered column inside the grid */
 .split .centered {
-  width: auto;
+  /* auto margins would shrink-wrap the column inside the grid cell */
+  margin: 0;
+  width: 100%;
   max-width: none;
   padding-inline: clamp(1rem, 3vw, 2.5rem);
 }
@@ -81,6 +83,10 @@
   color: var(--ev-green-text);
   justify-content: flex-start;
   gap: 0.125rem;
+}
+
+.cal-event-sunblock[data-kind="open"] .event-time {
+  white-space: normal;
 }
 
 .allday-cell[data-closed] {
@@ -112,4 +118,8 @@
     border-inline-end: none;
     border-bottom: 1px solid var(--border);
   }
+}
+
+[hidden] {
+  display: none !important;
 }
