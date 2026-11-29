@@ -16,7 +16,7 @@ const { TtlCache, getOrFetch } = require("./cache");
 const PLACES_API_KEY = defineSecret("PLACES_API_KEY");
 const FETCH_TIMEOUT_MS = 8000;
 const RESOLVE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
-const DETAILS_TTL_MS = 6 * 60 * 60 * 1000;
+const DETAILS_TTL_MS = 24 * 60 * 60 * 1000; // hours rarely change; Place Details is the Enterprise SKU
 const PLACE_ID_RE = /^[A-Za-z0-9_-]{10,300}$/;
 const DETAILS_FIELDS = "id,displayName,formattedAddress,regularOpeningHours,timeZone,utcOffsetMinutes,googleMapsUri";
 
@@ -119,7 +119,7 @@ exports.hours = onRequest({ secrets: [PLACES_API_KEY], cors: true, maxInstances:
         const m = /^\/([^/]+)\.ics$/.exec(path);
         if (m && PLACE_ID_RE.test(m[1])) {
             const ics = detailsToIcs(await getDetails(m[1]));
-            send(res, 200, "text/calendar; charset=utf-8", ics, "public, max-age=3600, s-maxage=21600");
+            send(res, 200, "text/calendar; charset=utf-8", ics, "public, max-age=3600, s-maxage=86400");
             return;
         }
 

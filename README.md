@@ -106,7 +106,7 @@ cd functions && npm install && cd ..
 firebase deploy --only functions,hosting
 ```
 
-Caching: the function caches details for 6 hours in memory, and responses send `s-maxage=21600` so Firebase Hosting's CDN serves repeat requests. Calendar apps poll feeds every few hours, so the CDN absorbs most requests.
+Caching: the function caches details for 24 hours in memory, and responses send `s-maxage=86400` so Firebase Hosting's CDN serves repeat requests. Calendar apps poll feeds every few hours, so the CDN absorbs most requests.
 
 ### Planned improvements
 
