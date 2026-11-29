@@ -1,0 +1,104 @@
+"use strict";
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const HC = require("../hourscal");
+
+// aria-label from the Beverly Bootstraps place page (narrow no-break spaces included).
+const BEVERLY = "Sunday, Closed; Monday, 9:30\u202fAM to 6\u202fPM; Tuesday, 9:30\u202fAM to 6\u202fPM; " +
+    "Wednesday, 9:30\u202fAM to 6\u202fPM; Thursday, 9:30\u202fAM to 6\u202fPM; Friday, 9:30\u202fAM to 6\u202fPM; " +
+    "Saturday, 10\u202fAM to 5\u202fPM. Hide open hours for the week";
+const NOW = new Date("2026-11-29T19:46:00Z"); // Sunday 2:46 PM in New York
+
+test("parses the Maps aria-label", () => {
+    const { days, found } = HC.parseWeek(BEVERLY);
+    assert.equal(found, 7);
+    assert.deepEqual(days[0], []);
+    assert.deepEqual(days[1], [{ start: 570, end: 1080 }]);
+    assert.deepEqual(days[6], [{ start: 600, end: 1020 }]);
+});
+
+test("parses table rows with en dashes, split shifts, overnight, 24h", () => {
+    const { days } = HC.parseWeek([
+        ["Monday", "11\u202fAM\u20132\u202fPM, 5\u20139\u202fPM"],
+        ["Tuesday", "6\u202fPM\u20132\u202fAM"],
+        ["Wednesday", "Open 24 hours"],
+        ["Thursday(Thanksgiving)", "9\u202fAM\u20132\u202fPM"],
+        ["Friday", "09:00\u201317:30"],
+        ["Saturday", "Hours might differ"],
+        ["Sunday", "12\u202fPM\u201312\u202fAM"],
+    ]);
+    assert.deepEqual(days[1], [{ start: 660, end: 840 }, { start: 1020, end: 1260 }]);
+    assert.deepEqual(days[2], [{ start: 1080, end: 1560 }]);
+    assert.deepEqual(days[3], [{ start: 0, end: 1440 }]);
+    assert.deepEqual(days[4], [{ start: 540, end: 840 }]);
+    assert.deepEqual(days[5], [{ start: 540, end: 1050 }]);
+    assert.equal(days[6], undefined);
+    assert.deepEqual(days[0], [{ start: 720, end: 1440 }]);
+});
+
+test("groups identical ranges into one weekly event", () => {
+    const groups = HC.groupWeek(HC.parseWeek(BEVERLY).days);
+    assert.deepEqual(groups, [
+        { start: 570, end: 1080, days: [1, 2, 3, 4, 5] },
+        { start: 600, end: 1020, days: [6] },
+    ]);
+});
+
+test("builds an .ics with weekly RRULEs starting on a matching day", () => {
+    const ics = HC.buildIcs({
+        name: "Beverly Bootstraps Thrift Shop",
+        address: "198 Rantoul St, Beverly, MA 01915",
+        url: "https://www.google.com/maps/place/Beverly+Bootstraps",
+        days: HC.parseWeek(BEVERLY).days,
+        timeZone: "America/New_York",
+        key: "0x89e3:0x1",
+        now: NOW,
+    });
+    assert.match(ics, /^BEGIN:VCALENDAR\r\n/);
+    assert.match(ics, /DTSTART;TZID=America\/New_York:20261130T093000\r\n/);
+    assert.match(ics, /DTEND;TZID=America\/New_York:20261130T180000\r\n/);
+    assert.match(ics, /RRULE:FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR\r\n/);
+    assert.match(ics, /DTSTART;TZID=America\/New_York:20261205T100000\r\n/);
+    assert.match(ics, /RRULE:FREQ=WEEKLY;BYDAY=SA\r\n/);
+    assert.match(ics, /LOCATION:198 Rantoul St\\, Beverly\\, MA 01915/);
+    assert.equal((ics.match(/BEGIN:VEVENT/g) || []).length, 2);
+    assert.match(ics, /TRANSP:TRANSPARENT/);
+    for (const line of ics.split("\r\n")) {
+        assert.ok(Buffer.byteLength(line) <= 75, `line too long: ${line}`);
+    }
+});
+
+test("overnight ranges end on the next day", () => {
+    const days = new Array(7).fill([]);
+    days[5] = [{ start: 1080, end: 1560 }];
+    const ics = HC.buildIcs({ name: "Bar", days, timeZone: "America/New_York", now: NOW });
+    assert.match(ics, /DTSTART;TZID=America\/New_York:20261204T180000/);
+    assert.match(ics, /DTEND;TZID=America\/New_York:20261205T020000/);
+});
+
+test("converts Places API periods", () => {
+    const periods = [1, 2, 3, 4, 5].map((day) => ({
+        open: { day, hour: 9, minute: 30 }, close: { day, hour: 18, minute: 0 },
+    }));
+    periods.push({ open: { day: 6, hour: 22, minute: 0 }, close: { day: 0, hour: 2, minute: 0 } });
+    const days = HC.periodsToDays(periods);
+    assert.deepEqual(days[0], []);
+    assert.deepEqual(days[1], [{ start: 570, end: 1080 }]);
+    assert.deepEqual(days[6], [{ start: 1320, end: 1560 }]);
+    assert.deepEqual(HC.periodsToDays([{ open: { day: 0, hour: 0, minute: 0 } }])[3], [{ start: 0, end: 1440 }]);
+});
+
+test("time zone helpers", () => {
+    assert.ok(HC.isValidTimeZone("America/New_York"));
+    assert.ok(!HC.isValidTimeZone("Not/AZone"));
+    assert.equal(HC.offsetToTimeZone(-300), "Etc/GMT+5");
+    assert.equal(HC.offsetToTimeZone(330), "UTC");
+});
+
+test("extension copy of hourscal.js matches functions copy", () => {
+    const a = fs.readFileSync(path.join(__dirname, "../hourscal.js"), "utf8");
+    const b = fs.readFileSync(path.join(__dirname, "../../extension/src/hourscal.js"), "utf8");
+    assert.equal(b, a, "run `npm run sync` from the repo root");
+});

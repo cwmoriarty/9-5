@@ -1,0 +1,344 @@
+/*
+ * Google Maps content script: replaces the "Nearby" action on place pages with
+ * "Add hours to calendar" and shows a dialog to add the hours to Apple Calendar
+ * or Google Calendar.
+ */
+(() => {
+    "use strict";
+
+    const HC = globalThis.HoursCal;
+    const CONFIG = globalThis.HoursCalConfig || {};
+    const MARK = "data-hourscal";
+    const LABEL = "Add hours to calendar";
+    const SVG_NS = "http://www.w3.org/2000/svg";
+    // Material "event" icon.
+    const ICON_PATH = "M17 12h-5v5h5v-5zM16 1v2H8V1H6v2H5c-1.11 0-1.99.9-1.99 2L3 19c0 1.1.89 2 2 2h14c1.1 0 2-.9 2-2V5c0-1.1-.9-2-2-2h-1V1h-2zm3 18H5V8h14v11z";
+    const GOOGLE_IMPORT_URL = "https://calendar.google.com/calendar/r/settings/export";
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+    // ---------- Button injection ----------
+
+    function isPlacePage() {
+        return location.pathname.startsWith("/maps/place/");
+    }
+
+    function findNearby() {
+        const direct = document.querySelector('button[data-value="Nearby"], button[aria-label^="Nearby"]');
+        if (direct) return direct;
+        for (const b of document.querySelectorAll('[role="main"] button')) {
+            if (b.textContent.trim() === "Nearby") return b;
+        }
+        return null;
+    }
+
+    function stripMapsHooks(root) {
+        const attrs = ["jsaction", "jslog", "jscontroller", "jsmodel", "data-value", "data-tooltip", "id"];
+        for (const el of [root, ...root.querySelectorAll("*")]) {
+            for (const a of attrs) el.removeAttribute(a);
+        }
+    }
+
+    function makeIcon(size) {
+        const svg = document.createElementNS(SVG_NS, "svg");
+        svg.setAttribute("viewBox", "0 0 24 24");
+        svg.setAttribute("width", size);
+        svg.setAttribute("height", size);
+        svg.setAttribute("fill", "currentColor");
+        svg.setAttribute("aria-hidden", "true");
+        svg.style.verticalAlign = "middle";
+        const path = document.createElementNS(SVG_NS, "path");
+        path.setAttribute("d", ICON_PATH);
+        svg.append(path);
+        return svg;
+    }
+
+    function replaceIcon(btn) {
+        for (const el of btn.querySelectorAll("img, svg, span, div")) {
+            const tag = el.tagName.toLowerCase();
+            if (tag === "img" || tag === "svg") {
+                el.replaceWith(makeIcon("20px"));
+                return;
+            }
+            const text = el.textContent.trim();
+            const isGlyph = el.children.length === 0 && /^[\uE000-\uF8FF]$/u.test(text);
+            const isSymbolFont = el.children.length === 0 && /google-symbols|material/i.test(el.className);
+            if (isGlyph || isSymbolFont) {
+                el.textContent = "";
+                el.append(makeIcon("1em"));
+                return;
+            }
+        }
+    }
+
+    function replaceLabel(btn) {
+        const walker = document.createTreeWalker(btn, NodeFilter.SHOW_TEXT);
+        let node;
+        while ((node = walker.nextNode())) {
+            if (node.nodeValue.trim() === "Nearby") {
+                node.nodeValue = LABEL;
+                return;
+            }
+        }
+    }
+
+    function ensureButton() {
+        if (!isPlacePage()) return;
+        const nearby = findNearby();
+        if (!nearby || nearby.getAttribute(MARK) === "hidden") return;
+        const btn = nearby.cloneNode(true);
+        stripMapsHooks(btn);
+        btn.setAttribute(MARK, "button");
+        btn.setAttribute("aria-label", LABEL);
+        btn.setAttribute("title", LABEL);
+        btn.type = "button";
+        replaceLabel(btn);
+        replaceIcon(btn);
+        btn.addEventListener("click", (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            e.stopImmediatePropagation();
+            openDialog();
+        });
+        nearby.parentElement?.querySelectorAll(`:scope > [${MARK}="button"]`).forEach((old) => old.remove());
+        nearby.setAttribute(MARK, "hidden");
+        nearby.before(btn);
+    }
+
+    function injectPageStyle() {
+        const style = document.createElement("style");
+        style.textContent = `[${MARK}="hidden"]{display:none !important}`;
+        (document.head || document.documentElement).append(style);
+    }
+
+    // ---------- Scraping ----------
+
+    function readHours(root) {
+        for (const el of root.querySelectorAll("[aria-label]")) {
+            const label = el.getAttribute("aria-label");
+            if (!/(sunday|monday|tuesday)/i.test(label) || !label.includes(";")) continue;
+            const week = HC.parseWeek(label);
+            if (week.found >= 3) return week;
+        }
+        for (const table of root.querySelectorAll("table")) {
+            const rows = [...table.rows]
+                .map((r) => [...r.cells])
+                .filter((cells) => cells.length >= 2)
+                .map((cells) => [cells[0].textContent, cells[1].getAttribute("aria-label") || cells[1].textContent]);
+            const week = HC.parseWeek(rows);
+            if (week.found >= 3) return week;
+        }
+        return null;
+    }
+
+    async function expandHours(root) {
+        const toggle = root.querySelector('[data-item-id="oh"], [jsaction*="openhours"], [aria-expanded="false"][aria-label*="hours" i]');
+        if (!toggle) return;
+        toggle.click();
+        await sleep(800);
+    }
+
+    async function scrapePlace() {
+        const nearby = document.querySelector(`[${MARK}="hidden"]`) || findNearby();
+        const root = nearby?.closest('[role="main"]') || document;
+        const name = HC.clean(root.querySelector("h1")?.textContent) ||
+            document.title.replace(/\s*-\s*Google Maps\s*$/, "");
+        const addrEl = root.querySelector('[data-item-id="address"]');
+        const address = HC.clean((addrEl?.getAttribute("aria-label") || addrEl?.textContent || "")
+            .replace(/^Address:\s*/i, ""));
+        let week = readHours(root);
+        if (!week) {
+            await expandHours(root);
+            week = readHours(root);
+        }
+        const ftid = (location.href.match(/!1s(0x[0-9a-f]+:0x[0-9a-f]+)/i) || [])[1] || "";
+        return { name, address, week, ftid, url: location.href.split("?")[0] };
+    }
+
+    // ---------- Calendar actions ----------
+
+    function downloadIcs(text, filename) {
+        const a = document.createElement("a");
+        a.href = `data:text/calendar;charset=utf-8,${encodeURIComponent(text)}`;
+        a.download = filename;
+        a.style.display = "none";
+        document.body.append(a);
+        a.click();
+        a.remove();
+    }
+
+    function buildFile(place, timeZone) {
+        return HC.buildIcs({
+            name: place.name,
+            address: place.address,
+            url: place.url,
+            days: place.week.days,
+            timeZone,
+            key: place.ftid || `${place.name}|${place.address}`,
+        });
+    }
+
+    async function resolveFeed(place) {
+        const base = CONFIG.backendUrl.replace(/\/+$/, "");
+        const q = new URLSearchParams({ q: [place.name, place.address].filter(Boolean).join(", ") });
+        if (place.ftid) q.set("ftid", place.ftid);
+        const res = await fetch(`${base}/hours/resolve?${q}`);
+        if (!res.ok) throw new Error(`Lookup failed (HTTP ${res.status})`);
+        const { placeId } = await res.json();
+        if (!placeId) throw new Error("Place not found");
+        const https = `${base}/hours/${encodeURIComponent(placeId)}.ics`;
+        return { https, webcal: https.replace(/^https?:/, "webcal:") };
+    }
+
+    // ---------- Dialog ----------
+
+    let host;
+    let shadow;
+
+    const DIALOG_CSS = `
+        :host { all: initial; }
+        dialog {
+            --accent: #2d6a4f; --accent-hover: #23533d; --accent-soft: rgba(45,106,79,.11); --on-accent: #fff;
+            --bg: #fff; --fg: #1f1f1f; --muted: #5f6368; --line: #e0e0e0;
+            font: 14px/1.45 "Google Sans", Roboto, system-ui, sans-serif;
+            color: var(--fg); background: var(--bg);
+            border: 1px solid var(--line); border-radius: 16px; padding: 0;
+            width: min(380px, calc(100vw - 32px));
+            box-shadow: 0 12px 40px rgba(0,0,0,.25);
+        }
+        @media (prefers-color-scheme: dark) {
+            dialog {
+                --accent: #74c69d; --accent-hover: #8fd4b2; --accent-soft: rgba(116,198,157,.14); --on-accent: #0c1f17;
+                --bg: #202124; --fg: #e8eaed; --muted: #9aa0a6; --line: #3c4043;
+            }
+        }
+        dialog::backdrop { background: rgba(0,0,0,.35); }
+        .wrap { padding: 20px; }
+        header { display: flex; align-items: start; justify-content: space-between; gap: 12px; }
+        h2 { margin: 0; font-size: 18px; font-weight: 500; }
+        .sub { color: var(--muted); margin: 2px 0 0; }
+        .x { border: 0; background: none; color: var(--muted); font-size: 22px; line-height: 1; cursor: pointer; padding: 0 4px; }
+        table { width: 100%; border-collapse: collapse; margin: 16px 0; }
+        td { padding: 3px 0; vertical-align: top; }
+        td:first-child { width: 7.5em; color: var(--muted); }
+        label { display: block; color: var(--muted); font-size: 12px; margin-bottom: 4px; }
+        input { box-sizing: border-box; width: 100%; font: inherit; color: var(--fg); background: transparent;
+            border: 1px solid var(--line); border-radius: 8px; padding: 6px 8px; }
+        .actions { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 16px; }
+        .actions button { font: inherit; font-weight: 500; cursor: pointer; border-radius: 999px; padding: 9px 12px;
+            border: 1px solid var(--accent); background: var(--accent-soft); color: var(--accent); }
+        .actions button.primary { background: var(--accent); color: var(--on-accent); }
+        .actions button:hover { border-color: var(--accent-hover); }
+        .actions button.primary:hover { background: var(--accent-hover); }
+        .note { color: var(--muted); font-size: 12px; margin: 12px 0 0; }
+        .error { color: #d93025; }
+    `;
+
+    function el(tag, props = {}, ...children) {
+        const node = document.createElement(tag);
+        for (const [k, v] of Object.entries(props)) {
+            if (k === "class") node.className = v;
+            else if (k.startsWith("on")) node.addEventListener(k.slice(2), v);
+            else node.setAttribute(k, v);
+        }
+        node.append(...children.filter((c) => c != null));
+        return node;
+    }
+
+    function getDialog() {
+        if (!host || !host.isConnected) {
+            host = el("div", { id: "hourscal-host" });
+            shadow = host.attachShadow({ mode: "open" });
+            shadow.append(el("style", {}, DIALOG_CSS), el("dialog"));
+            document.body.append(host);
+            shadow.querySelector("dialog").addEventListener("click", (e) => {
+                if (e.target.tagName === "DIALOG") e.target.close(); // backdrop click
+            });
+        }
+        return shadow.querySelector("dialog");
+    }
+
+    function render(dialog, title, subtitle, ...body) {
+        dialog.replaceChildren(el("div", { class: "wrap" },
+            el("header", {},
+                el("div", {}, el("h2", {}, title), subtitle ? el("p", { class: "sub" }, subtitle) : null),
+                el("button", { class: "x", "aria-label": "Close", onclick: () => dialog.close() }, "×")),
+            ...body));
+    }
+
+    async function openDialog() {
+        const dialog = getDialog();
+        render(dialog, LABEL, "Reading hours…");
+        if (!dialog.open) dialog.showModal();
+
+        const place = await scrapePlace();
+        if (!place.week) {
+            render(dialog, place.name || LABEL, place.address,
+                el("p", { class: "note error" },
+                    "Couldn't find opening hours on this page. Open the hours list under the address and try again."));
+            return;
+        }
+
+        const rows = [1, 2, 3, 4, 5, 6, 0].map((d) =>
+            el("tr", {}, el("td", {}, HC.DAY_NAMES[d]), el("td", {}, HC.formatDay(place.week.days[d]))));
+        const subscribe = Boolean(CONFIG.backendUrl);
+        const tzInput = el("input", {
+            id: "hourscal-tz", list: "hourscal-tz-list", spellcheck: "false",
+            value: Intl.DateTimeFormat().resolvedOptions().timeZone,
+        });
+        const zones = typeof Intl.supportedValuesOf === "function" ? Intl.supportedValuesOf("timeZone") : [];
+        const tzField = subscribe ? null : el("div", {},
+            el("label", { for: "hourscal-tz" }, "Time zone of this place"),
+            tzInput,
+            el("datalist", { id: "hourscal-tz-list" }, ...zones.map((z) => el("option", { value: z }))));
+        const note = el("p", { class: "note" }, subscribe
+            ? "Subscribes to a feed that stays up to date with Google Maps."
+            : "Downloads an .ics file with weekly events. Apple: open the file to add it to Calendar. Google: choose the file under Import.");
+
+        const run = async (target) => {
+            note.className = "note";
+            try {
+                if (subscribe) {
+                    note.textContent = "Looking up place…";
+                    const feed = await resolveFeed(place);
+                    if (target === "apple") location.href = feed.webcal;
+                    else window.open(`https://calendar.google.com/calendar/r?cid=${encodeURIComponent(feed.webcal)}`, "_blank", "noopener");
+                    note.textContent = "Opened your calendar app.";
+                    return;
+                }
+                const tz = tzInput.value.trim();
+                if (!HC.isValidTimeZone(tz)) throw new Error(`Unknown time zone "${tz}"`);
+                downloadIcs(buildFile(place, tz), `${HC.slugify(place.name)}-hours.ics`);
+                if (target === "google") window.open(GOOGLE_IMPORT_URL, "_blank", "noopener");
+                note.textContent = target === "google"
+                    ? "Downloaded. In the Google Calendar tab, choose the file under Import."
+                    : "Downloaded. Open the file to add it to Apple Calendar.";
+            } catch (err) {
+                note.className = "note error";
+                note.textContent = err.message;
+            }
+        };
+
+        render(dialog, place.name, place.address,
+            el("table", {}, ...rows),
+            tzField,
+            el("div", { class: "actions" },
+                el("button", { onclick: () => run("apple") }, "Apple Calendar"),
+                el("button", { class: "primary", onclick: () => run("google") }, "Google Calendar")),
+            note);
+    }
+
+    // ---------- Boot ----------
+
+    injectPageStyle();
+    let scheduled = false;
+    const observer = new MutationObserver(() => {
+        if (scheduled) return;
+        scheduled = true;
+        requestAnimationFrame(() => {
+            scheduled = false;
+            ensureButton();
+        });
+    });
+    observer.observe(document.documentElement, { childList: true, subtree: true });
+    ensureButton();
+})();
