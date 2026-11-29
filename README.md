@@ -42,6 +42,8 @@ npm test         # syncs hourscal.js, runs node:test suite
 npm run build    # dist/maps-hours-calendar-{chrome,firefox}-<version>.zip
 ```
 
+Fake place page for checking the button and dialog without loading the extension: run `python3 -m http.server 8791` from the repo root, then open http://127.0.0.1:8791/test/fixture/maps/place/.
+
 Load unpacked:
 
 - **Chrome**: `chrome://extensions` → Developer mode → Load unpacked → `dist/chrome` (or `extension/`).

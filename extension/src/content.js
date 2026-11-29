@@ -19,7 +19,8 @@
     // ---------- Button injection ----------
 
     function isPlacePage() {
-        return location.pathname.startsWith("/maps/place/");
+        // Substring match so test/fixture/maps/place/ also works when served locally.
+        return location.pathname.includes("/maps/place/");
     }
 
     function findNearby() {
