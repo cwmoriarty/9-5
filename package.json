@@ -2,8 +2,10 @@
   "name": "maps-hours-calendar",
   "private": true,
   "scripts": {
-    "sync": "cp functions/hourscal.js extension/src/hourscal.js",
+    "sync": "cp functions/hourscal.js extension/src/hourscal.js && cp functions/hourscal.js public/hourscal.js",
     "test": "npm run sync && node --test functions/test/",
-    "build": "npm run sync && node scripts/build.mjs"
+    "build": "npm run sync && node scripts/build.mjs",
+    "config": "node scripts/write-config.mjs",
+    "serve": "npm run sync && node scripts/write-config.mjs && python3 -m http.server 8791 --bind 127.0.0.1 --directory public"
   }
 }

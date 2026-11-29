@@ -1,0 +1,115 @@
+/* Layout for the hours site. Calendar styles come from sunblock.css (copied from sunblock.app). */
+
+.split {
+  flex: 1;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 46rem);
+  min-height: 100dvh;
+}
+
+/* Map pane */
+.map-pane {
+  position: sticky;
+  top: 0;
+  height: 100dvh;
+  display: flex;
+  flex-direction: column;
+  border-inline-end: 1px solid var(--border);
+  background: var(--toolbar);
+}
+
+.map-search {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.5rem;
+  border-bottom: 1px solid var(--border);
+  background: var(--toolbar);
+}
+
+.map-search gmp-place-autocomplete,
+.map-search #autocompleteSlot {
+  flex: 1;
+  min-width: 0;
+}
+
+.map-search .locate-btn {
+  border-color: var(--border);
+  background: var(--surface);
+}
+
+#map {
+  flex: 1;
+  min-height: 0;
+}
+
+.map-notice {
+  margin: auto;
+  max-width: 22rem;
+  padding: 1.5rem;
+  text-align: center;
+  font-size: 0.875rem;
+  color: var(--text-sec);
+}
+
+.map-notice code {
+  font-family: var(--font-mono);
+  font-size: 0.8125rem;
+}
+
+/* Calendar column: reuse sunblock's centered column inside the grid */
+.split .centered {
+  width: auto;
+  max-width: none;
+  padding-inline: clamp(1rem, 3vw, 2.5rem);
+}
+
+.split .libleft {
+  position: static;
+  margin-top: 2rem;
+}
+
+.cal-time-gutter[data-count] {
+  /* sunblock's gutter has 7 labels; ours varies, so keep the same spacing rules */
+  justify-content: space-between;
+}
+
+/* Open-hours blocks */
+.cal-event-sunblock[data-kind="open"] {
+  border-inline-start-color: #34c759;
+  background: var(--ev-green-bg);
+  color: var(--ev-green-text);
+  justify-content: flex-start;
+  gap: 0.125rem;
+}
+
+.allday-cell[data-closed] {
+  color: var(--apple-red);
+}
+
+.station-subline [data-open="true"] {
+  color: var(--ev-green-text);
+  font-weight: 500;
+}
+
+.station-subline [data-open="false"] {
+  color: var(--apple-red);
+  font-weight: 500;
+}
+
+.inspector-desc {
+  white-space: pre-line;
+}
+
+@media (max-width: 960px) {
+  .split {
+    grid-template-columns: 1fr;
+  }
+
+  .map-pane {
+    position: relative;
+    height: 45dvh;
+    border-inline-end: none;
+    border-bottom: 1px solid var(--border);
+  }
+}

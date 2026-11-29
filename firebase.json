@@ -7,8 +7,9 @@
     }
   ],
   "hosting": {
+    "predeploy": ["node \"$PROJECT_DIR/scripts/write-config.mjs\""],
     "public": "public",
-    "ignore": ["firebase.json", "**/.*", "**/node_modules/**"],
+    "ignore": ["firebase.json", "config.example.js", "**/.*", "**/node_modules/**"],
     "headers": [
       {
         "source": "**",

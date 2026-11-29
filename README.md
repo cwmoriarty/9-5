@@ -35,6 +35,43 @@ firebase.json         Hosting rewrite /hours/** -> hours function
 scripts/build.mjs     builds dist/chrome and dist/firefox zips
 ```
 
+## Website (`public/`)
+
+A single page with a Google map on the left and a sunblock.app-style calendar preview on the right. Click a business on the map (or search for one) and the calendar shows its weekly hours next to a sample schedule. The page uses sunblock's stylesheet, copied unchanged to `public/sunblock.css`.
+
+- `index.html`, `app.mjs`: page and map wiring
+- `preview.mjs`: calendar layout math (tested in Node)
+- `app.css`: two-column layout and the green "Open" blocks
+- `config.js`: generated, not in git (see below)
+
+Without a key, the map pane shows a notice and the calendar shows a sample place.
+
+### The API key
+
+A browser can't show a Google map without receiving the key, so it's visible to anyone who opens the page. Google's answer is to restrict the key, not hide it. What this repo does:
+
+1. **Keeps the key out of git.** `public/config.js` is generated at deploy time by `scripts/write-config.mjs` from `MAPS_API_KEY` (a GitHub secret, or `.env` locally). Both files are in `.gitignore`.
+2. **Restricts the key** (do this in Google Cloud Console → Credentials):
+   - Application restriction: HTTP referrers, for example `https://cwmoriarty.github.io/*`, `https://<project>.web.app/*`, `http://127.0.0.1:8791/*`
+   - API restriction: Maps JavaScript API and Places API (New) only
+   - Optional: daily quota caps on both APIs
+3. **Keeps the server key separate.** The feed function uses `PLACES_API_KEY`, a Firebase secret that never reaches the browser.
+
+### Run locally
+
+```sh
+echo 'MAPS_API_KEY=your-browser-key' > .env
+npm run serve        # http://127.0.0.1:8791
+```
+
+### Host on GitHub Pages
+
+Add repository secret `MAPS_API_KEY` (and optionally `MAPS_MAP_ID`, plus variable `HOURS_BACKEND_URL`), then set Pages → Source to "GitHub Actions". [.github/workflows/pages.yml](.github/workflows/pages.yml) runs the tests, writes `config.js`, and deploys `public/`.
+
+### Host on Firebase
+
+`firebase deploy` runs `write-config.mjs` as a Hosting predeploy step, using `MAPS_API_KEY` from your shell or `.env`. Hosting serves the page and the `/hours/**` feed from the same domain.
+
 ## Develop
 
 ```sh
