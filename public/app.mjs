@@ -176,6 +176,22 @@ function renderStatus(now) {
     }
     if (place.address) sub.append(` · ${place.address}`);
     if (place.sample) sub.append(" · sample place");
+
+    // Weekly table, Monday first, like the hours list on Google Maps.
+    const list = $("weekHours");
+    list.replaceChildren();
+    for (const d of [1, 2, 3, 4, 5, 6, 0]) {
+        const row = el("div", "week-hours-row");
+        if (d === now.weekday) row.dataset.today = "";
+        const ranges = place.days[d];
+        const dd = el("dd", null, allDayLabel(ranges).replace("Hours not listed", "—"));
+        if (Array.isArray(ranges) && ranges.length === 0) dd.dataset.closed = "";
+        if (Array.isArray(ranges) && ranges.length && !(ranges[0].start === 0 && ranges[0].end >= 1440)) {
+            dd.textContent = ranges.map((r) => `${longTime(r.start)} – ${longTime(r.end)}`).join(", ");
+        }
+        row.append(el("dt", null, WEEKDAY_LONG[d]), dd);
+        list.append(row);
+    }
 }
 
 function openInspector(date, block) {
