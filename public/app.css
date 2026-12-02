@@ -3,7 +3,7 @@
 .split {
   flex: 1;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 46rem);
+  grid-template-columns: minmax(18rem, 1fr) minmax(0, 56rem);
   min-height: 100dvh;
 }
 
@@ -74,6 +74,33 @@
 .cal-time-gutter[data-count] {
   /* sunblock's gutter has 7 labels; ours varies, so keep the same spacing rules */
   justify-content: space-between;
+}
+
+/* 7-day calendar layout */
+.cal-scroll {
+  overflow-x: auto;
+}
+
+.cal-scroll-inner {
+  min-width: 34rem;
+}
+
+.cal-day-header {
+  gap: 0.25rem;
+  padding: 0.45rem 0.125rem;
+}
+
+.allday-cell {
+  font-size: 0.6875rem;
+  padding: 0.25rem 0.125rem;
+}
+
+.events-layer {
+  inset: 0.875rem 0.125rem;
+}
+
+.cal-event {
+  padding: 0.1875rem 0.25rem;
 }
 
 /* Open-hours blocks */

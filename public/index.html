@@ -86,18 +86,22 @@
           </div>
           <div class="cal-toolbar-right">
             <div class="cal-nav-group" role="group" aria-label="Date navigation">
-              <button type="button" id="prevDaysBtn" class="cal-nav-btn" aria-label="Previous 3 days" disabled>‹</button>
+              <button type="button" id="prevDaysBtn" class="cal-nav-btn" aria-label="Previous week" disabled>‹</button>
               <button type="button" id="todayBtn" class="cal-nav-btn" disabled>Today</button>
-              <button type="button" id="nextDaysBtn" class="cal-nav-btn" aria-label="Next 3 days">›</button>
+              <button type="button" id="nextDaysBtn" class="cal-nav-btn" aria-label="Next week">›</button>
             </div>
           </div>
         </div>
 
-        <div class="cal-header-row" id="calHeaderRow"></div>
-        <div class="cal-allday-row" id="calAllDayRow"></div>
-        <div class="cal-body">
-          <div class="cal-time-gutter" id="calGutter" aria-hidden="true"></div>
-          <div class="cal-days-grid" id="calDaysGrid"></div>
+        <div class="cal-scroll">
+          <div class="cal-scroll-inner">
+            <div class="cal-header-row" id="calHeaderRow"></div>
+            <div class="cal-allday-row" id="calAllDayRow"></div>
+            <div class="cal-body">
+              <div class="cal-time-gutter" id="calGutter" aria-hidden="true"></div>
+              <div class="cal-days-grid" id="calDaysGrid"></div>
+            </div>
+          </div>
         </div>
 
         <div class="cal-options-bar">

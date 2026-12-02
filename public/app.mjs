@@ -1,7 +1,7 @@
 import {
     WEEKDAY_SHORT, WEEKDAY_LONG, SAMPLE_TEMPLATES,
     allDayLabel, blocksForWeekday, timeWindow, gutterLabels, layoutDay,
-    placeNow, addDays, openStatus, rangeLabel, longTime, guessTimeZone,
+    placeNow, addDays, openStatus, rangeLabel, longTime, shortTime, guessTimeZone,
 } from "./preview.mjs";
 
 const HC = globalThis.HoursCal;
@@ -14,7 +14,8 @@ const CONFIG = {
 };
 const GOOGLE_IMPORT_URL = "https://calendar.google.com/calendar/r/settings/export";
 const STORAGE_KEY = "hours_prefs_v1";
-const MAX_DAYS = 14;
+const VISIBLE_DAYS = 7;
+const MAX_OFFSET = 21; // 4 weeks total (current + 3 ahead)
 
 const SAMPLE_PLACE = {
     sample: true,
@@ -56,18 +57,20 @@ function el(tag, className, text) {
 function renderCalendar() {
     const { place } = state;
     const now = placeNow(place.utcOffsetMinutes);
-    const dates = [0, 1, 2].map((i) => addDays(now.date, state.dayOffset + i));
+    const weekStart = state.dayOffset - now.weekday; // Sunday–Saturday like macOS Calendar week view
+    const dates = Array.from({ length: VISIBLE_DAYS }, (_, i) => addDays(now.date, weekStart + i));
     const todayKey = addDays(now.date, 0).key;
     const win = timeWindow(place.days);
 
     $("prevDaysBtn").disabled = state.dayOffset <= 0;
     $("todayBtn").disabled = state.dayOffset === 0;
-    $("nextDaysBtn").disabled = state.dayOffset >= MAX_DAYS - 3;
+    $("nextDaysBtn").disabled = state.dayOffset >= MAX_OFFSET;
 
+    const last = dates[dates.length - 1];
     const monthName = (d, style) => new Date(Date.UTC(d.y, d.m, d.d)).toLocaleDateString(undefined, { month: style, timeZone: "UTC" });
-    $("calMonthTitle").textContent = dates[0].m === dates[2].m
-        ? `${monthName(dates[0], "long")} ${dates[2].y}`
-        : `${monthName(dates[0], "short")} – ${monthName(dates[2], "short")} ${dates[2].y}`;
+    $("calMonthTitle").textContent = dates[0].m === last.m
+        ? `${monthName(dates[0], "long")} ${last.y}`
+        : `${monthName(dates[0], "short")} – ${monthName(last, "short")} ${last.y}`;
 
     // Header + all-day strip
     const header = $("calHeaderRow");
@@ -146,8 +149,8 @@ function renderCalendar() {
                 btn.style.right = "0";
             }
             const timeText = o.rangeStart === 0 && o.rangeEnd === 1440
-                ? "All day"
-                : `${longTime(o.rangeStart)} – ${longTime(o.rangeEnd)}`;
+                ? "24h"
+                : `${shortTime(o.rangeStart)}–${shortTime(o.rangeEnd)}`;
             btn.append(el("span", "event-sunblock-text", "Open"), el("span", "event-time", timeText));
             btn.addEventListener("click", () => openInspector(d, o));
             layer.append(btn);
@@ -315,11 +318,11 @@ $("copyBtn").addEventListener("click", async () => {
 // ---------- Controls ----------
 
 function step(delta) {
-    state.dayOffset = Math.max(0, Math.min(MAX_DAYS - 3, state.dayOffset + delta));
+    state.dayOffset = Math.max(0, Math.min(MAX_OFFSET, state.dayOffset + delta));
     renderCalendar();
 }
-$("prevDaysBtn").addEventListener("click", () => step(-3));
-$("nextDaysBtn").addEventListener("click", () => step(3));
+$("prevDaysBtn").addEventListener("click", () => step(-VISIBLE_DAYS));
+$("nextDaysBtn").addEventListener("click", () => step(VISIBLE_DAYS));
 $("todayBtn").addEventListener("click", () => { state.dayOffset = 0; renderCalendar(); });
 $("optSample").addEventListener("change", (e) => {
     state.showSample = e.target.checked;
@@ -330,8 +333,8 @@ document.addEventListener("keydown", (e) => {
     if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey) return;
     if (["INPUT", "SELECT", "TEXTAREA"].includes(document.activeElement?.tagName)) return;
     if (document.activeElement?.closest?.("#map, gmp-place-autocomplete")) return;
-    if (e.key === "ArrowLeft") step(-3);
-    else if (e.key === "ArrowRight") step(3);
+    if (e.key === "ArrowLeft") step(-VISIBLE_DAYS);
+    else if (e.key === "ArrowRight") step(VISIBLE_DAYS);
     else if (e.key === "t" || e.key === "T") { state.dayOffset = 0; renderCalendar(); }
 });
 
