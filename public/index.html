@@ -7,18 +7,35 @@
   <meta name="color-scheme" content="light dark">
   <title>Hours — Opening Hours Calendar</title>
   <meta name="description" content="Pick a place on the map and add its opening hours to Apple Calendar or Google Calendar without marking you busy.">
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="">
   <link rel="stylesheet" href="./sunblock.css">
   <link rel="stylesheet" href="./app.css">
   <!-- config.js is generated at deploy time (scripts/write-config.mjs) and is not in git. -->
   <script src="./config.js"></script>
   <script src="./hourscal.js"></script>
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
 </head>
 
 <body>
   <div class="split">
     <section class="map-pane" aria-label="Map">
       <div class="map-search">
-        <div id="autocompleteSlot"></div>
+        <div class="map-search-box">
+          <label for="placeSearchInput" class="visually-hidden">Search for a place</label>
+          <input
+            type="search"
+            id="placeSearchInput"
+            class="search-input"
+            placeholder="Search for a place…"
+            autocomplete="off"
+            spellcheck="false"
+            role="combobox"
+            aria-expanded="false"
+            aria-autocomplete="list"
+            aria-controls="placeSearchResults"
+          >
+          <ul id="placeSearchResults" class="search-results" role="listbox" aria-label="Matching places" hidden></ul>
+        </div>
         <button type="button" id="locateBtn" class="locate-btn" aria-label="Center map on my location">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M20 10c0 4.993-5.539 10.193-7.399 11.799a1 1 0 0 1-1.202 0C9.539 20.193 4 14.993 4 10a8 8 0 0 1 16 0"/>
@@ -27,6 +44,11 @@
         </button>
       </div>
       <div id="map"></div>
+      <div id="mapStatus" class="map-status">
+        <span><span class="dot dot-osm" aria-hidden="true"></span>OSM hours</span>
+        <span><span class="dot dot-fallback" aria-hidden="true"></span>Google fallback</span>
+        <span id="mapStatusText" class="map-status-text">Zoom in to click places</span>
+      </div>
       <p id="mapNotice" class="map-notice" hidden></p>
     </section>
 

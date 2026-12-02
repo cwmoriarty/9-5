@@ -37,14 +37,17 @@ scripts/build.mjs     builds dist/chrome and dist/firefox zips
 
 ## Website (`public/`)
 
-A single page with a Google map on the left and a sunblock.app-style calendar preview on the right. Click a business on the map (or search for one) and the calendar shows its weekly hours next to a sample schedule. The page uses sunblock's stylesheet, copied unchanged to `public/sunblock.css`.
+A single page with an OpenStreetMap map (Leaflet) on the left and a 7-day sunblock.app-style calendar preview on the right. Click a nearby place on the map (or search via Nominatim) and the calendar shows its weekly hours next to a sample schedule.
 
-- `index.html`, `app.mjs`: page and map wiring
+- **OSM first (free)**: uses OpenStreetMap tiles, Overpass nearby POIs, and Nominatim search. Places with a valid `opening_hours` tag load directly from OSM with zero Google API calls.
+- **Google Places fallback**: if an OSM place has no hours (or unparseable/seasonal hours), or you pick "Search Google Places" in the search box, it calls Places API (New) REST directly (no Maps JavaScript API loads). Results are cached in `sessionStorage`.
+- Works even with no API key (OSM-only mode).
+
+- `index.html`, `app.mjs`: page, Leaflet map, Overpass/Nominatim, Google Places fallback
+- `osm-hours.mjs`: OSM `opening_hours` parser (tested in Node)
 - `preview.mjs`: calendar layout math (tested in Node)
-- `app.css`: two-column layout and the green "Open" blocks
+- `app.css`: two-column layout and 7-day calendar styles (on top of `sunblock.css`)
 - `config.js`: generated, not in git (see below)
-
-Without a key, the map pane shows a notice and the calendar shows a sample place.
 
 ### The API key
 

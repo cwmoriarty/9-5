@@ -25,12 +25,20 @@
   padding: 0.5rem;
   border-bottom: 1px solid var(--border);
   background: var(--toolbar);
+  position: relative;
+  z-index: 500;
 }
 
-.map-search gmp-place-autocomplete,
-.map-search #autocompleteSlot {
+.map-search-box {
+  position: relative;
   flex: 1;
   min-width: 0;
+}
+
+.map-search-box .search-input {
+  width: 100%;
+  font-size: 0.9375rem;
+  min-block-size: 2.25rem;
 }
 
 .map-search .locate-btn {
@@ -41,6 +49,56 @@
 #map {
   flex: 1;
   min-height: 0;
+  background: var(--toolbar);
+}
+
+@media (prefers-color-scheme: dark) {
+  #map .leaflet-tile-pane {
+    filter: invert(1) hue-rotate(180deg) brightness(0.92) contrast(0.9);
+  }
+}
+
+.map-status {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.5rem 0.875rem;
+  padding: 0.375rem 0.625rem;
+  border-top: 1px solid var(--border);
+  background: var(--toolbar);
+  font-size: 0.75rem;
+  color: var(--text-muted);
+}
+
+.map-status > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3125rem;
+}
+
+.map-status-text {
+  margin-inline-start: auto;
+}
+
+.dot {
+  width: 0.5rem;
+  height: 0.5rem;
+  border-radius: 50%;
+  display: inline-block;
+}
+
+.dot-osm {
+  background: #2d6a4f;
+}
+
+.dot-fallback {
+  background: #8e8e93;
+}
+
+@media (prefers-color-scheme: dark) {
+  .dot-osm {
+    background: #74c69d;
+  }
 }
 
 .map-notice {
