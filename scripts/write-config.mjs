@@ -18,8 +18,8 @@ if (existsSync(envFile)) {
 
 const config = {
     mapsApiKey: process.env.MAPS_API_KEY || "",
-    mapId: process.env.MAPS_MAP_ID || "DEMO_MAP_ID",
     backendUrl: process.env.HOURS_BACKEND_URL || "",
+    env: process.env.HOURS_ENV || "",
 };
 if (!config.mapsApiKey) console.warn("write-config: MAPS_API_KEY is not set; the site will show the sample place only.");
 

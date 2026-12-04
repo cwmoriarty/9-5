@@ -2,7 +2,7 @@ name: Deploy site to GitHub Pages
 
 on:
   push:
-    branches: [main]
+    branches: [main, dev]
   workflow_dispatch:
 
 permissions:
@@ -30,8 +30,8 @@ jobs:
         run: node scripts/write-config.mjs
         env:
           MAPS_API_KEY: ${{ secrets.MAPS_API_KEY }}
-          MAPS_MAP_ID: ${{ secrets.MAPS_MAP_ID }}
           HOURS_BACKEND_URL: ${{ vars.HOURS_BACKEND_URL }}
+          HOURS_ENV: dev
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with:

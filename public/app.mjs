@@ -368,7 +368,7 @@ document.addEventListener("keydown", (e) => {
 function setPlace(place) {
     state.place = place;
     state.dayOffset = 0;
-    document.title = `${place.name} hours — Hours`;
+    document.title = `${place.name} hours — Hours${CONFIG.env ? ` (${CONFIG.env})` : ""}`;
     $("calSyncStatus").dataset.state = "synced";
     $("calSyncText").textContent = "";
     syncLinks();
@@ -798,6 +798,10 @@ $("locateBtn").addEventListener("click", () => {
 
 // ---------- Boot ----------
 
+if (CONFIG.env) {
+    const h1 = document.querySelector(".site-header h1");
+    if (h1) h1.append(" ", el("span", "env-badge", CONFIG.env));
+}
 state.showSample = loadPrefs().showSample ?? true;
 $("optSample").checked = state.showSample;
 setPlace(SAMPLE_PLACE);
