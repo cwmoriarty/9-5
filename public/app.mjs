@@ -41,7 +41,7 @@ const SAMPLE_PLACE = {
         "Wednesday, 9:30 AM to 6 PM; Thursday, 9:30 AM to 6 PM; Friday, 9:30 AM to 6 PM; Saturday, 10 AM to 5 PM").days,
 };
 
-const state = { place: SAMPLE_PLACE, dayOffset: 0, showSample: true };
+const state = { place: SAMPLE_PLACE, dayOffset: 0, showSample: false };
 const $ = (id) => document.getElementById(id);
 
 function loadPrefs() {
@@ -367,7 +367,7 @@ $("nextDaysBtn").addEventListener("click", () => step(VISIBLE_DAYS));
 $("todayBtn").addEventListener("click", () => { state.dayOffset = 0; renderCalendar(); });
 $("optSample").addEventListener("change", (e) => {
     state.showSample = e.target.checked;
-    savePrefs({ showSample: state.showSample });
+    savePrefs({ showSampleUserCal: state.showSample });
     renderCalendar();
 });
 document.addEventListener("keydown", (e) => {
@@ -944,7 +944,7 @@ if (CONFIG.env) {
     const h1 = document.querySelector(".site-header h1");
     if (h1) h1.append(" ", el("span", "env-badge", CONFIG.env));
 }
-state.showSample = loadPrefs().showSample ?? true;
+state.showSample = loadPrefs().showSampleUserCal ?? false;
 $("optSample").checked = state.showSample;
 setPlace(SAMPLE_PLACE);
 initMap();
