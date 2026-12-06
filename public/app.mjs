@@ -536,7 +536,11 @@ async function searchGoogleCandidates(query, lat, lng) {
 
 // ---------- Map, POI pins, and click-anywhere place selection ----------
 
-let map;
+let mapMode = "osm"; // "google" or "osm"
+let gmap = null;
+let gmarker = null;
+let GMarkerClass = null;
+let map; // Leaflet map when in "osm" mode
 let selectedMarker;
 let poiLayer;
 let poiRenderer;
@@ -550,8 +554,42 @@ function setMapStatus(text) {
     $("mapStatusText").textContent = text;
 }
 
+function getMapCenter() {
+    if (mapMode === "google" && gmap) {
+        const c = gmap.getCenter();
+        return c ? { lat: c.lat(), lng: c.lng() } : null;
+    }
+    if (map) {
+        const c = map.getCenter();
+        return { lat: c.lat, lng: c.lng };
+    }
+    return null;
+}
+
+function getMapViewbox() {
+    if (mapMode === "google" && gmap) {
+        const b = gmap.getBounds();
+        if (!b) return null;
+        const sw = b.getSouthWest();
+        const ne = b.getNorthEast();
+        return `${sw.lng()},${ne.lat()},${ne.lng()},${sw.lat()}`;
+    }
+    if (map) {
+        const b = map.getBounds();
+        return `${b.getWest()},${b.getNorth()},${b.getEast()},${b.getSouth()}`;
+    }
+    return null;
+}
+
 function focusPin(lat, lng, pan = true) {
-    if (!map || !Number.isFinite(lat) || !Number.isFinite(lng)) return;
+    if (!Number.isFinite(lat) || !Number.isFinite(lng)) return;
+    if (mapMode === "google" && gmap) {
+        if (gmarker) gmarker.position = { lat, lng };
+        else if (GMarkerClass) gmarker = new GMarkerClass({ map: gmap, position: { lat, lng } });
+        if (pan) gmap.panTo({ lat, lng });
+        return;
+    }
+    if (!map) return;
     if (!selectedMarker) {
         selectedMarker = L.marker([lat, lng]).addTo(map);
     } else {
@@ -883,7 +921,17 @@ async function runSearch(query) {
     if (searchAbort) searchAbort.abort();
     searchAbort = new AbortController();
     const signal = searchAbort.signal;
-    const center = map?.getCenter();
+    const center = getMapCenter();
+
+    if (mapMode === "google" && CONFIG.mapsApiKey) {
+        try {
+            const gItems = await searchGoogleCandidates(query, center?.lat, center?.lng);
+            if (!signal.aborted) renderSearchOptions(gItems);
+            return;
+        } catch (err) {
+            console.warn("Places search error, falling back:", err);
+        }
+    }
 
     const params = new URLSearchParams({
         q: query,
@@ -892,10 +940,8 @@ async function runSearch(query) {
         addressdetails: "1",
         limit: "6",
     });
-    if (map) {
-        const b = map.getBounds();
-        params.set("viewbox", `${b.getWest()},${b.getNorth()},${b.getEast()},${b.getSouth()}`);
-    }
+    const viewbox = getMapViewbox();
+    if (viewbox) params.set("viewbox", viewbox);
 
     let items = [];
     try {
@@ -968,10 +1014,51 @@ searchInput.addEventListener("keydown", (e) => {
 });
 searchInput.addEventListener("blur", () => setTimeout(closeSearch, 150));
 
-// ---------- Map init ----------
+// ---------- Map init (Google Maps primary, automatic OpenStreetMap fallback) ----------
 
-function initMap() {
-    if (typeof L === "undefined") {
+const LEAFLET_CSS_URL = "https://unpkg.com/leaflet@1.9.4/dist/leaflet.css";
+const LEAFLET_CSS_SRI = "sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=";
+const LEAFLET_JS_URL = "https://unpkg.com/leaflet@1.9.4/dist/leaflet.js";
+const LEAFLET_JS_SRI = "sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=";
+
+function loadLeafletAssets() {
+    if (typeof globalThis.L !== "undefined") return Promise.resolve();
+    const css = new Promise((resolve, reject) => {
+        const link = document.createElement("link");
+        link.rel = "stylesheet";
+        link.href = LEAFLET_CSS_URL;
+        link.integrity = LEAFLET_CSS_SRI;
+        link.crossOrigin = "anonymous";
+        link.onload = resolve;
+        link.onerror = reject;
+        document.head.append(link);
+    });
+    const js = new Promise((resolve, reject) => {
+        const script = document.createElement("script");
+        script.src = LEAFLET_JS_URL;
+        script.integrity = LEAFLET_JS_SRI;
+        script.crossOrigin = "anonymous";
+        script.onload = resolve;
+        script.onerror = reject;
+        document.head.append(script);
+    });
+    return Promise.all([css, js]);
+}
+
+function loadGoogleMapsBootstrap(params) {
+    /* eslint-disable */
+    ((g) => { var h, a, k, p = "The Google Maps JavaScript API", c = "google", l = "importLibrary", q = "__ib__", m = document, b = window; b = b[c] || (b[c] = {}); var d = b.maps || (b.maps = {}), r = new Set, e = new URLSearchParams, u = () => h || (h = new Promise(async (f, n) => { await (a = m.createElement("script")); e.set("libraries", [...r] + ""); for (k in g) e.set("key" === k ? k : k.replace(/[A-Z]/g, t => "_" + t[0].toLowerCase()), g[k]); e.set("callback", c + ".maps." + q); a.src = `https://maps.${c}apis.com/maps/api/js?` + e; d[q] = f; a.onerror = () => h = n(Error(p + " could not load.")); a.nonce = m.querySelector("script[nonce]")?.nonce || ""; m.head.append(a) })); d[l] ? console.warn(p + " only loads once. Ignoring:", g) : d[l] = (f, ...n) => r.add(f) && u().then(() => d[l](f, ...n)) })(params);
+    /* eslint-enable */
+}
+
+async function initOsmMap() {
+    mapMode = "osm";
+    gmap = null;
+    gmarker = null;
+    $("map").replaceChildren();
+    try {
+        await loadLeafletAssets();
+    } catch {
         $("map").hidden = true;
         $("mapStatus").hidden = true;
         const notice = $("mapNotice");
@@ -1000,11 +1087,67 @@ function initMap() {
         overpassTimer = setTimeout(loadNearbyPois, 550);
     });
     loadNearbyPois();
+}
 
-    const requested = new URLSearchParams(location.search).get("place");
+async function initGoogleMap() {
+    mapMode = "google";
+    let fellBack = false;
+    const fallback = () => {
+        if (fellBack) return;
+        fellBack = true;
+        initOsmMap();
+    };
+    window.gm_authFailure = fallback;
+
+    try {
+        loadGoogleMapsBootstrap({ key: CONFIG.mapsApiKey, v: "weekly" });
+        const [{ Map }, { AdvancedMarkerElement }] = await Promise.all([
+            google.maps.importLibrary("maps"),
+            google.maps.importLibrary("marker"),
+        ]);
+        if (fellBack) return;
+        GMarkerClass = AdvancedMarkerElement;
+        const prefs = loadPrefs();
+        const startCenter = prefs.center || CONFIG.center;
+        gmap = new Map($("map"), {
+            center: startCenter,
+            zoom: prefs.zoom || 16,
+            mapId: CONFIG.mapId || "DEMO_MAP_ID",
+            colorScheme: "FOLLOW_SYSTEM",
+            clickableIcons: true,
+            mapTypeControl: false,
+            streetViewControl: false,
+            fullscreenControl: false,
+        });
+
+        gmap.addListener("click", (e) => {
+            if (!e.placeId) return;
+            e.stop();
+            selectCandidate({ placeId: e.placeId, name: "place" }, { pan: false });
+        });
+        gmap.addListener("idle", () => {
+            const c = gmap.getCenter();
+            if (c) savePrefs({ center: { lat: c.lat(), lng: c.lng() }, zoom: gmap.getZoom() });
+        });
+    } catch (err) {
+        console.warn("Google Map unavailable, switching to OpenStreetMap:", err);
+        fallback();
+    }
+}
+
+async function initMap() {
+    const params = new URLSearchParams(location.search);
+    const forceOsm = params.get("map") === "osm";
+    if (!CONFIG.mapsApiKey || forceOsm) {
+        await initOsmMap();
+    } else {
+        await initGoogleMap();
+    }
+
+    const requested = params.get("place") || loadPrefs().placeId;
     if (requested && PLACE_ID_RE.test(requested) && CONFIG.mapsApiKey) {
         fetchGooglePlaceById(requested).then((p) => {
-            if (Number.isFinite(p.lat) && Number.isFinite(p.lng)) focusPin(p.lat, p.lng);
+            if (Number.isFinite(p.lat) && Number.isFinite(p.lng)) focusPin(p.lat, p.lng, Boolean(params.get("place")));
             setPlace(p);
         }).catch((err) => console.error("Initial place lookup failed:", err));
     }
@@ -1016,9 +1159,18 @@ $("placeTrigger").addEventListener("click", () => {
 });
 
 $("locateBtn").addEventListener("click", () => {
-    if (!map || !("geolocation" in navigator)) return;
+    if (!("geolocation" in navigator)) return;
     navigator.geolocation.getCurrentPosition(
-        (pos) => map.setView([pos.coords.latitude, pos.coords.longitude], 16),
+        (pos) => {
+            const lat = pos.coords.latitude;
+            const lng = pos.coords.longitude;
+            if (mapMode === "google" && gmap) {
+                gmap.panTo({ lat, lng });
+                gmap.setZoom(16);
+            } else if (map) {
+                map.setView([lat, lng], 16);
+            }
+        },
         (err) => console.warn("Geolocation failed:", err.message),
         { enableHighAccuracy: false, timeout: 10000, maximumAge: 300000 },
     );

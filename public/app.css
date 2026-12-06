@@ -50,6 +50,9 @@
   flex: 1;
   min-height: 0;
   background: var(--toolbar);
+}
+
+#map.leaflet-container {
   cursor: pointer;
 }
 
