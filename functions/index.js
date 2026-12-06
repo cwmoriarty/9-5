@@ -21,6 +21,7 @@ const {
 
 const PLACES_API_KEY = defineSecret("PLACES_API_KEY");
 const MAPKIT_PRIVATE_KEY = defineSecret("MAPKIT_PRIVATE_KEY");
+const HERE_API_KEY = defineSecret("HERE_API_KEY");
 const FETCH_TIMEOUT_MS = 7500;
 const RESOLVE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const DETAILS_TTL_MS = 7 * 24 * 60 * 60 * 1000;
@@ -177,7 +178,7 @@ function hereItemToModel(item) {
 }
 
 async function lookupHerePlace({ name, address, lat, lng }) {
-    const apiKey = process.env.HERE_API_KEY;
+    const apiKey = HERE_API_KEY.value() || process.env.HERE_API_KEY;
     if (!apiKey || !hereDailyBudget.consume()) return null;
     const q = [name, address].filter(Boolean).join(", ");
     if (!q) return null;
@@ -185,7 +186,7 @@ async function lookupHerePlace({ name, address, lat, lng }) {
     if (Number.isFinite(lat) && Number.isFinite(lng)) {
         params.set("at", `${lat.toFixed(6)},${lng.toFixed(6)}`);
     } else {
-        params.set("in", "countryCode:USA,CAN,GBR,AUS");
+        params.set("at", "39.8283,-98.5795");
     }
     const data = await fetchJson(`https://discover.search.hereapi.com/v1/discover?${params}`, { timeoutMs: 5000 });
     for (const item of data.items || []) {
@@ -196,7 +197,7 @@ async function lookupHerePlace({ name, address, lat, lng }) {
 }
 
 async function getHereDetailsById(hereId) {
-    const apiKey = process.env.HERE_API_KEY;
+    const apiKey = HERE_API_KEY.value() || process.env.HERE_API_KEY;
     if (!apiKey || !hereDailyBudget.consume()) {
         const err = new Error("HERE unavailable");
         err.status = 404;
@@ -374,7 +375,7 @@ function send(res, status, type, body, cache = "no-store") {
 }
 
 exports.hours = onRequest(
-    { secrets: [PLACES_API_KEY, MAPKIT_PRIVATE_KEY], maxInstances: 3, memory: "256MiB", timeoutSeconds: 15 },
+    { secrets: [PLACES_API_KEY, MAPKIT_PRIVATE_KEY, HERE_API_KEY], maxInstances: 3, memory: "256MiB", timeoutSeconds: 15 },
     async (req, res) => {
         res.setHeader("X-Content-Type-Options", "nosniff");
         res.setHeader("X-Frame-Options", "DENY");
@@ -461,7 +462,7 @@ exports.hours = onRequest(
                     return;
                 }
                 // Try HERE first when available so /resolve can return a HERE feed ID without hitting Google
-                if (process.env.HERE_API_KEY) {
+                if (HERE_API_KEY.value() || process.env.HERE_API_KEY) {
                     try {
                         const hereHit = await lookupHerePlace({ name: q, address: "", lat: NaN, lng: NaN });
                         if (hereHit?.feedId) {
