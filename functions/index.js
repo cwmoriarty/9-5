@@ -20,6 +20,7 @@ const {
 } = require("./providers");
 
 const PLACES_API_KEY = defineSecret("PLACES_API_KEY");
+const MAPKIT_PRIVATE_KEY = defineSecret("MAPKIT_PRIVATE_KEY");
 const FETCH_TIMEOUT_MS = 7500;
 const RESOLVE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const DETAILS_TTL_MS = 7 * 24 * 60 * 60 * 1000;
@@ -373,7 +374,7 @@ function send(res, status, type, body, cache = "no-store") {
 }
 
 exports.hours = onRequest(
-    { secrets: [PLACES_API_KEY], maxInstances: 3, memory: "256MiB", timeoutSeconds: 15 },
+    { secrets: [PLACES_API_KEY, MAPKIT_PRIVATE_KEY], maxInstances: 3, memory: "256MiB", timeoutSeconds: 15 },
     async (req, res) => {
         res.setHeader("X-Content-Type-Options", "nosniff");
         res.setHeader("X-Frame-Options", "DENY");
@@ -409,9 +410,9 @@ exports.hours = onRequest(
                     send(res, 429, "application/json", { error: "Too many requests" });
                     return;
                 }
-                const privateKeyPem = process.env.MAPKIT_PRIVATE_KEY || "";
+                const privateKeyPem = MAPKIT_PRIVATE_KEY.value() || "";
                 const teamId = process.env.MAPKIT_TEAM_ID || "H6PKD5RFCR";
-                const keyId = process.env.MAPKIT_KEY_ID || "DSDQQ78D7V";
+                const keyId = process.env.MAPKIT_KEY_ID || "2TR324FNP5";
                 const reqOrigin = req.headers.origin;
                 const tokenOrigin = reqOrigin && ALLOWED_ORIGINS.has(reqOrigin) ? reqOrigin : "https://9-5.app";
                 const token = signMapKitToken({ teamId, keyId, privateKeyPem, origin: tokenOrigin, ttlSec: 3600 });
