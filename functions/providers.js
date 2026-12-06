@@ -1,0 +1,188 @@
+"use strict";
+/*
+ * Multi-provider helpers for 9–5:
+ *   - parseOsmOpeningHours(raw): OpenStreetMap opening_hours -> days[7]
+ *   - parseHereOpeningHours(openingHours): HERE v7 openingHours[].structured -> days[7]
+ *   - signMapKitToken(opts): ES256 JWT for Apple MapKit JS using built-in node:crypto
+ */
+const crypto = require("node:crypto");
+
+const OSM_DAY_MAP = { su: 0, mo: 1, tu: 2, we: 3, th: 4, fr: 5, sa: 6 };
+const BYDAY_MAP = { SU: 0, MO: 1, TU: 2, WE: 3, TH: 4, FR: 5, SA: 6 };
+const DAY_TOKEN = "(?:mo|tu|we|th|fr|sa|su)";
+const DAY_SPEC_RE = new RegExp(
+    `^(${DAY_TOKEN}(?:\\s*-\\s*${DAY_TOKEN})?(?:\\s*,\\s*${DAY_TOKEN}(?:\\s*-\\s*${DAY_TOKEN})?)*)\\s+(.+)$`,
+    "i",
+);
+const RANGE_RE = /^(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})$/;
+const MONTH_OR_COMPLEX_RE = /\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec|sunrise|sunset|dawn|dusk|week|easter|sh)\b/i;
+
+function expandOsmDaySpec(spec) {
+    const out = new Set();
+    for (const part of spec.toLowerCase().split(",")) {
+        const trimmed = part.trim();
+        if (trimmed.includes("-")) {
+            const [a, b] = trimmed.split("-").map((s) => OSM_DAY_MAP[s.trim()]);
+            if (a === undefined || b === undefined) return null;
+            let d = a;
+            for (let i = 0; i < 7; i++) {
+                out.add(d);
+                if (d === b) break;
+                d = (d + 1) % 7;
+            }
+        } else {
+            const d = OSM_DAY_MAP[trimmed];
+            if (d === undefined) return null;
+            out.add(d);
+        }
+    }
+    return [...out];
+}
+
+function parseOsmTimeRanges(str) {
+    const t = str.trim().toLowerCase();
+    if (t === "off" || t === "closed") return [];
+    if (t === "open" || t === "00:00-24:00") return [{ start: 0, end: 1440 }];
+    const ranges = [];
+    for (const seg of t.split(",")) {
+        const m = RANGE_RE.exec(seg.trim());
+        if (!m) return null;
+        const sh = Number(m[1]);
+        const sm = Number(m[2]);
+        const eh = Number(m[3]);
+        const em = Number(m[4]);
+        if (sh > 24 || sm > 59 || eh > 29 || em > 59) return null;
+        const start = sh * 60 + sm;
+        let end = eh * 60 + em;
+        if (end <= start) end += 1440;
+        ranges.push({ start, end });
+    }
+    return ranges.length ? ranges : null;
+}
+
+function parseOsmOpeningHours(raw) {
+    if (!raw || typeof raw !== "string" || /"/.test(raw)) return null;
+    const cleaned = raw.replace(/[\u2010-\u2015\u2212]/g, "-").replace(/\s+/g, " ").trim();
+    if (!cleaned || MONTH_OR_COMPLEX_RE.test(cleaned)) return null;
+    if (/^24\/7$/i.test(cleaned)) {
+        return Array.from({ length: 7 }, () => [{ start: 0, end: 1440 }]);
+    }
+
+    const days = Array.from({ length: 7 }, () => undefined);
+    let parsedAny = false;
+    for (const rawClause of cleaned.split(";")) {
+        const clause = rawClause.trim();
+        if (!clause || /^ph\b/i.test(clause)) continue;
+        const withoutPh = clause.replace(/\bph\s*,\s*/gi, "").replace(/\s*,\s*ph\b/gi, "").trim();
+        const dayMatch = DAY_SPEC_RE.exec(withoutPh);
+        if (dayMatch) {
+            const targetDays = expandOsmDaySpec(dayMatch[1]);
+            const ranges = parseOsmTimeRanges(dayMatch[2]);
+            if (!targetDays || ranges === null) return null;
+            for (const d of targetDays) days[d] = ranges.map((r) => ({ ...r }));
+            parsedAny = true;
+            continue;
+        }
+        const bare = parseOsmTimeRanges(withoutPh);
+        if (bare !== null) {
+            for (let d = 0; d < 7; d++) days[d] = bare.map((r) => ({ ...r }));
+            parsedAny = true;
+            continue;
+        }
+        return null;
+    }
+    if (!parsedAny) return null;
+    for (let d = 0; d < 7; d++) {
+        if (days[d] === undefined) days[d] = [];
+    }
+    return days;
+}
+
+function formatOsmAddress(tags = {}) {
+    const street = [tags["addr:housenumber"], tags["addr:street"]].filter(Boolean).join(" ");
+    const cityState = [tags["addr:city"], tags["addr:state"]].filter(Boolean).join(", ");
+    const tail = [cityState, tags["addr:postcode"]].filter(Boolean).join(" ");
+    return [street, tail].filter(Boolean).join(", ");
+}
+
+/**
+ * Parse HERE Geocoding & Search v7 `openingHours` array into days[7] or null.
+ * Example structured entry:
+ *   { start: "T093000", duration: "PT08H30M", recurrence: "FREQ:DAILY;BYDAY:MO,TU,WE,TH,FR" }
+ */
+function parseHereOpeningHours(openingHours) {
+    if (!Array.isArray(openingHours) || openingHours.length === 0) return null;
+    const days = Array.from({ length: 7 }, () => []);
+    let matchedAny = false;
+
+    for (const block of openingHours) {
+        if (!block || !Array.isArray(block.structured)) continue;
+        for (const rule of block.structured) {
+            const sm = /^T(\d{2})(\d{2})(?:\d{2})?$/.exec(rule?.start || "");
+            const dm = /^PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?$/.exec(rule?.duration || "");
+            if (!sm || !dm) continue;
+            const start = Number(sm[1]) * 60 + Number(sm[2]);
+            const durMin = Number(dm[1] || 0) * 60 + Number(dm[2] || 0);
+            if (durMin <= 0) continue;
+
+            const rec = String(rule.recurrence || "");
+            const bydayMatch = /BYDAY[:=]([A-Z,]+)/i.exec(rec);
+            const dayIndices = bydayMatch
+                ? bydayMatch[1].toUpperCase().split(",").map((tok) => BYDAY_MAP[tok.trim()]).filter((n) => n !== undefined)
+                : [0, 1, 2, 3, 4, 5, 6];
+            if (!dayIndices.length) continue;
+
+            for (const d of dayIndices) {
+                days[d].push({ start, end: start + durMin });
+                matchedAny = true;
+            }
+        }
+    }
+
+    if (!matchedAny) return null;
+    for (const r of days) r.sort((a, b) => a.start - b.start);
+    return days;
+}
+
+/** Parse "+02:00" or "-05:00" UTC offset string from HERE timeZone.utcOffset into minutes. */
+function parseUtcOffsetString(str) {
+    const m = /^([+-])(\d{2}):(\d{2})$/.exec(String(str || "").trim());
+    if (!m) return null;
+    const sign = m[1] === "-" ? -1 : 1;
+    return sign * (Number(m[2]) * 60 + Number(m[3]));
+}
+
+function base64UrlEncode(input) {
+    const buf = Buffer.isBuffer(input) ? input : Buffer.from(String(input), "utf8");
+    return buf.toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
+/**
+ * Sign an ES256 Apple MapKit JS token.
+ *   teamId: 10-char Apple Developer Team ID (iss)
+ *   keyId:  10-char MapKit JS Key ID (kid)
+ *   privateKeyPem: contents of AuthKey_<KEYID>.p8 (newlines or literal \n supported)
+ *   origin: optional origin restriction (e.g. "https://9-5.app")
+ */
+function signMapKitToken({ teamId, keyId, privateKeyPem, origin, nowSec = Math.floor(Date.now() / 1000), ttlSec = 3600 }) {
+    if (!teamId || !keyId || !privateKeyPem) return null;
+    const pem = String(privateKeyPem).replace(/\\n/g, "\n").trim();
+    const header = { alg: "ES256", typ: "JWT", kid: keyId };
+    const payload = { iss: teamId, iat: nowSec, exp: nowSec + ttlSec };
+    if (origin) payload.origin = origin;
+
+    const signingInput = `${base64UrlEncode(JSON.stringify(header))}.${base64UrlEncode(JSON.stringify(payload))}`;
+    const sig = crypto.sign("sha256", Buffer.from(signingInput, "utf8"), {
+        key: pem,
+        dsaEncoding: "ieee-p1363",
+    });
+    return `${signingInput}.${base64UrlEncode(sig)}`;
+}
+
+module.exports = {
+    parseOsmOpeningHours,
+    formatOsmAddress,
+    parseHereOpeningHours,
+    parseUtcOffsetString,
+    signMapKitToken,
+};

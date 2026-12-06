@@ -18,7 +18,7 @@
 
     // ---------- Button injection ----------
 
-    const PLACE_ID_RE = /^[A-Za-z0-9_-]{10,300}$/;
+    const PLACE_ID_RE = /^[A-Za-z0-9:_-]{8,300}$/;
 
     function isPlacePage() {
         if (location.pathname.startsWith("/maps/place/")) return true;

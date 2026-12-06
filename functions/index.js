@@ -2,25 +2,34 @@
 /*
  * 9–5 calendar backend (https://9-5.app).
  *
- *   GET /hours/resolve?q=<name, address>&ftid=<0x..:0x..>  -> { placeId }
- *   GET /hours/<placeId>.ics                               -> text/calendar feed
- *
- * Emulator: http://127.0.0.1:5001/<project>/us-central1/hours/ChIJ....ics
- * Secret:   firebase functions:secrets:set PLACES_API_KEY
+ *   GET /hours/mapkit-token                                -> { token } (ES256 Apple MapKit JS JWT)
+ *   GET /hours/place?name=...&lat=...&lng=...&address=...  -> 30-day cached OSM -> HERE -> Google waterfall
+ *   GET /hours/resolve?q=<name, address>                   -> { placeId }
+ *   GET /hours/<id>.ics                                    -> text/calendar feed (OSM, HERE, or Google ID)
  */
 const { onRequest } = require("firebase-functions/v2/https");
 const { defineSecret } = require("firebase-functions/params");
 const HC = require("./hourscal");
 const { TtlCache, getOrFetch, RateLimiter, DailyBudget } = require("./cache");
+const {
+    parseOsmOpeningHours,
+    formatOsmAddress,
+    parseHereOpeningHours,
+    parseUtcOffsetString,
+    signMapKitToken,
+} = require("./providers");
 
 const PLACES_API_KEY = defineSecret("PLACES_API_KEY");
-const FETCH_TIMEOUT_MS = 8000;
+const FETCH_TIMEOUT_MS = 7500;
 const RESOLVE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
-const DETAILS_TTL_MS = 24 * 60 * 60 * 1000; // Place Details is the Enterprise SKU; cache 24h
-const PLACE_ID_RE = /^[A-Za-z0-9_-]{10,300}$/;
-const DETAILS_FIELDS = "id,displayName,formattedAddress,regularOpeningHours,timeZone,utcOffsetMinutes,googleMapsUri";
+const DETAILS_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const PLACE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const GOOGLE_ID_RE = /^[A-Za-z0-9_-]{10,300}$/;
+const HERE_ID_RE = /^here:[A-Za-z0-9:_-]{8,240}$/;
+const OSM_ID_RE = /^osm-(node|way|relation)-(\d{1,18})$/;
+const DETAILS_FIELDS = "id,displayName,formattedAddress,businessStatus,regularOpeningHours,timeZone,utcOffsetMinutes,googleMapsUri";
 
-const ALLOWED_RESOLVE_ORIGINS = new Set([
+const ALLOWED_ORIGINS = new Set([
     "https://9-5.app",
     "https://www.9-5.app",
     "https://hours-calendar-516220.web.app",
@@ -33,29 +42,34 @@ const ALLOWED_RESOLVE_ORIGINS = new Set([
 ]);
 
 const resolveCache = new TtlCache(1024);
-const detailsCache = new TtlCache(512);
+const detailsCache = new TtlCache(1024);
+const placeWaterfallCache = new TtlCache(2048);
 const inFlightResolve = new Map();
 const inFlightDetails = new Map();
-const resolveLimiter = new RateLimiter({ windowMs: 10 * 60 * 1000, max: 30 });
-const icsLimiter = new RateLimiter({ windowMs: 10 * 60 * 1000, max: 60 });
-const detailsDailyBudget = new DailyBudget(48); // stays inside 50/day GCP quota
+const inFlightPlace = new Map();
 
-async function placesFetch(url, { method = "GET", body, fieldMask }) {
+const apiLimiter = new RateLimiter({ windowMs: 10 * 60 * 1000, max: 45 });
+const icsLimiter = new RateLimiter({ windowMs: 10 * 60 * 1000, max: 60 });
+const hereDailyBudget = new DailyBudget(1400); // <= ~43,400/mo -> <= $12/mo past 30k free
+const googleDailyBudget = new DailyBudget(28); // <= 868/mo -> $0/mo inside 1,000 free tier
+
+function googleSearchUrl(name, address) {
+    const q = [name, address].filter(Boolean).join(", ");
+    return `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(q || "place")}`;
+}
+
+async function fetchJson(url, { method = "GET", headers = {}, body, timeoutMs = FETCH_TIMEOUT_MS } = {}) {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
         const res = await fetch(url, {
             method,
             signal: controller.signal,
-            headers: {
-                "Content-Type": "application/json",
-                "X-Goog-Api-Key": PLACES_API_KEY.value(),
-                "X-Goog-FieldMask": fieldMask,
-            },
-            body: body ? JSON.stringify(body) : undefined,
+            headers,
+            body,
         });
         if (!res.ok) {
-            const err = new Error(`Places API HTTP ${res.status}`);
+            const err = new Error(`Upstream HTTP ${res.status}`);
             err.status = res.status;
             throw err;
         }
@@ -65,23 +79,181 @@ async function placesFetch(url, { method = "GET", body, fieldMask }) {
     }
 }
 
-/** Text Search with an IDs-only field mask (Essentials IDs Only SKU). */
-function resolvePlaceId(query) {
-    return getOrFetch(resolveCache, inFlightResolve, query.toLowerCase(), RESOLVE_TTL_MS, async () => {
-        const data = await placesFetch("https://places.googleapis.com/v1/places:searchText", {
-            method: "POST",
-            body: { textQuery: query, pageSize: 1 },
-            fieldMask: "places.id",
-        });
-        const id = data.places?.[0]?.id || null;
-        return id && PLACE_ID_RE.test(id) ? id : null;
+// ---------- Tier 1: OpenStreetMap ($0) ----------
+
+function nameMatches(a, b) {
+    const norm = (s) => String(s || "").toLowerCase().replace(/[^a-z0-9]+/g, "");
+    const na = norm(a);
+    const nb = norm(b);
+    if (!na || !nb) return false;
+    return na.includes(nb) || nb.includes(na);
+}
+
+async function lookupOsmPlace({ name, lat, lng }) {
+    if (!name || !Number.isFinite(lat) || !Number.isFinite(lng)) return null;
+    const query = `[out:json][timeout:4];nwr(around:60,${lat.toFixed(6)},${lng.toFixed(6)})["name"]["opening_hours"];out tags center 10;`;
+    for (const endpoint of ["https://overpass.kumi.systems/api/interpreter", "https://overpass-api.de/api/interpreter"]) {
+        try {
+            const data = await fetchJson(endpoint, {
+                method: "POST",
+                headers: { "Content-Type": "application/x-www-form-urlencoded" },
+                body: new URLSearchParams({ data: query }).toString(),
+                timeoutMs: 3500,
+            });
+            for (const el of data.elements || []) {
+                const elName = el.tags?.name;
+                if (!nameMatches(elName, name)) continue;
+                const days = parseOsmOpeningHours(el.tags?.opening_hours);
+                if (!days) continue;
+                const address = formatOsmAddress(el.tags);
+                const osmId = `osm-${el.type || "node"}-${el.id}`;
+                return {
+                    feedId: osmId,
+                    placeId: osmId,
+                    name: elName,
+                    address,
+                    url: googleSearchUrl(elName, address),
+                    timeZone: "",
+                    utcOffsetMinutes: null,
+                    businessStatus: "OPERATIONAL",
+                    days,
+                };
+            }
+            return null;
+        } catch {
+            // Try next Overpass mirror or fall through to Tier 2.
+        }
+    }
+    return null;
+}
+
+async function getOsmDetailsById(osmId) {
+    const m = OSM_ID_RE.exec(osmId);
+    if (!m) return null;
+    const [, kind, numId] = m;
+    const query = `[out:json][timeout:5];${kind}(${numId});out tags center;`;
+    const data = await fetchJson("https://overpass.kumi.systems/api/interpreter", {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ data: query }).toString(),
+        timeoutMs: 5000,
+    });
+    const el = data.elements?.[0];
+    if (!el) return null;
+    const name = el.tags?.name || "Place";
+    const address = formatOsmAddress(el.tags);
+    const days = parseOsmOpeningHours(el.tags?.opening_hours) || new Array(7).fill(undefined);
+    return {
+        id: osmId,
+        name,
+        address,
+        url: googleSearchUrl(name, address),
+        timeZone: "UTC",
+        days,
+    };
+}
+
+// ---------- Tier 2: HERE Places API (30k/mo free, $0.88/1k after) ----------
+
+function hereItemToModel(item) {
+    const days = parseHereOpeningHours(item.openingHours);
+    if (!days) return null;
+    const name = item.title || "Place";
+    const address = item.address?.label ? item.address.label.replace(new RegExp(`^${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")},\\s*`, "i"), "") : "";
+    const tzName = HC.isValidTimeZone(item.timeZone?.name) ? item.timeZone.name : "";
+    const utcOffsetMinutes = parseUtcOffsetString(item.timeZone?.utcOffset);
+    return {
+        feedId: HERE_ID_RE.test(item.id || "") ? item.id : "",
+        placeId: HERE_ID_RE.test(item.id || "") ? item.id : "",
+        name,
+        address,
+        url: googleSearchUrl(name, address),
+        timeZone: tzName,
+        utcOffsetMinutes,
+        businessStatus: "OPERATIONAL",
+        days,
+    };
+}
+
+async function lookupHerePlace({ name, address, lat, lng }) {
+    const apiKey = process.env.HERE_API_KEY;
+    if (!apiKey || !hereDailyBudget.consume()) return null;
+    const q = [name, address].filter(Boolean).join(", ");
+    if (!q) return null;
+    const params = new URLSearchParams({ q, limit: "3", show: "tz", apiKey });
+    if (Number.isFinite(lat) && Number.isFinite(lng)) {
+        params.set("at", `${lat.toFixed(6)},${lng.toFixed(6)}`);
+    } else {
+        params.set("in", "countryCode:USA,CAN,GBR,AUS");
+    }
+    const data = await fetchJson(`https://discover.search.hereapi.com/v1/discover?${params}`, { timeoutMs: 5000 });
+    for (const item of data.items || []) {
+        const model = hereItemToModel(item);
+        if (model) return model;
+    }
+    return null;
+}
+
+async function getHereDetailsById(hereId) {
+    const apiKey = process.env.HERE_API_KEY;
+    if (!apiKey || !hereDailyBudget.consume()) {
+        const err = new Error("HERE unavailable");
+        err.status = 404;
+        throw err;
+    }
+    const params = new URLSearchParams({ id: hereId, show: "tz", apiKey });
+    const item = await fetchJson(`https://lookup.search.hereapi.com/v1/lookup?${params}`, { timeoutMs: 5000 });
+    const name = item.title || "Place";
+    const address = item.address?.label || "";
+    const timeZone = HC.isValidTimeZone(item.timeZone?.name)
+        ? item.timeZone.name
+        : HC.offsetToTimeZone(parseUtcOffsetString(item.timeZone?.utcOffset));
+    const days = parseHereOpeningHours(item.openingHours) || new Array(7).fill(undefined);
+    return {
+        id: hereId,
+        name,
+        address,
+        url: googleSearchUrl(name, address),
+        timeZone,
+        days,
+    };
+}
+
+// ---------- Tier 3: Google Places API (1,000/mo free, capped at 30/day = $0) ----------
+
+function placesFetch(url, { method = "GET", body, fieldMask }) {
+    return fetchJson(url, {
+        method,
+        headers: {
+            "Content-Type": "application/json",
+            "X-Goog-Api-Key": PLACES_API_KEY.value(),
+            "X-Goog-FieldMask": fieldMask,
+        },
+        body: body ? JSON.stringify(body) : undefined,
     });
 }
 
-function getDetails(placeId) {
+function resolveGooglePlaceId(query, lat, lng) {
+    const key = `${query.toLowerCase()}|${Number.isFinite(lat) ? lat.toFixed(3) : ""}|${Number.isFinite(lng) ? lng.toFixed(3) : ""}`;
+    return getOrFetch(resolveCache, inFlightResolve, key, RESOLVE_TTL_MS, async () => {
+        const body = { textQuery: query, pageSize: 1 };
+        if (Number.isFinite(lat) && Number.isFinite(lng)) {
+            body.locationBias = { circle: { center: { latitude: lat, longitude: lng }, radius: 600 } };
+        }
+        const data = await placesFetch("https://places.googleapis.com/v1/places:searchText", {
+            method: "POST",
+            body,
+            fieldMask: "places.id",
+        });
+        const id = data.places?.[0]?.id || null;
+        return id && GOOGLE_ID_RE.test(id) ? id : null;
+    });
+}
+
+function getGoogleDetails(placeId) {
     return getOrFetch(detailsCache, inFlightDetails, placeId, DETAILS_TTL_MS, async () => {
-        if (!detailsDailyBudget.consume()) {
-            const err = new Error("Daily Place Details budget reached");
+        if (!googleDailyBudget.consume()) {
+            const err = new Error("Daily Google Place Details cap reached");
             err.status = 429;
             throw err;
         }
@@ -91,21 +263,80 @@ function getDetails(placeId) {
     });
 }
 
-function detailsToIcs(place, now = new Date()) {
-    const timeZone = HC.isValidTimeZone(place.timeZone?.id)
-        ? place.timeZone.id
-        : HC.offsetToTimeZone(place.utcOffsetMinutes);
-    return HC.buildIcs({
-        name: place.displayName?.text,
-        address: place.formattedAddress,
-        url: place.googleMapsUri,
-        days: HC.periodsToDays(place.regularOpeningHours?.periods),
+function googlePlaceToWaterfallModel(place) {
+    const name = place.displayName?.text || "Place";
+    const address = place.formattedAddress || "";
+    const timeZone = HC.isValidTimeZone(place.timeZone?.id) ? place.timeZone.id : "";
+    const utcOffsetMinutes = Number.isFinite(place.utcOffsetMinutes) ? place.utcOffsetMinutes : null;
+    const businessStatus = place.businessStatus || "OPERATIONAL";
+    const days = businessStatus === "CLOSED_PERMANENTLY"
+        ? Array.from({ length: 7 }, () => [])
+        : HC.periodsToDays(place.regularOpeningHours?.periods);
+    return {
+        feedId: place.id,
+        placeId: place.id,
+        name,
+        address,
+        url: place.googleMapsUri || googleSearchUrl(name, address),
         timeZone,
-        key: place.id,
+        utcOffsetMinutes,
+        businessStatus,
+        days,
+    };
+}
+
+async function resolvePlaceWaterfall({ name, address, lat, lng, placeId }) {
+    const cacheKey = placeId
+        ? `pid:${placeId}`
+        : `wf:${name.toLowerCase()}|${address.toLowerCase()}|${Number.isFinite(lat) ? lat.toFixed(4) : ""}|${Number.isFinite(lng) ? lng.toFixed(4) : ""}`;
+
+    return getOrFetch(placeWaterfallCache, inFlightPlace, cacheKey, PLACE_TTL_MS, async () => {
+        if (placeId && GOOGLE_ID_RE.test(placeId)) {
+            return googlePlaceToWaterfallModel(await getGoogleDetails(placeId));
+        }
+
+        // 1. OpenStreetMap ($0)
+        const osmHit = await lookupOsmPlace({ name, lat, lng });
+        if (osmHit) return osmHit;
+
+        // 2. HERE Places API ($0 up to 30k/mo, $0.88/1k after)
+        try {
+            const hereHit = await lookupHerePlace({ name, address, lat, lng });
+            if (hereHit) return hereHit;
+        } catch (err) {
+            console.warn("HERE lookup skipped:", err.message);
+        }
+
+        // 3. Google Places API ($0 inside 30/day free cap)
+        const query = [name, address].filter(Boolean).join(", ");
+        if (!query) return null;
+        const gId = await resolveGooglePlaceId(query, lat, lng);
+        if (!gId) return null;
+        return googlePlaceToWaterfallModel(await getGoogleDetails(gId));
+    });
+}
+
+function modelToIcs(model, now = new Date()) {
+    const timeZone = HC.isValidTimeZone(model.timeZone)
+        ? model.timeZone
+        : HC.offsetToTimeZone(model.utcOffsetMinutes);
+    return HC.buildIcs({
+        name: model.name,
+        address: model.address,
+        url: model.url,
+        days: model.days,
+        timeZone,
+        key: model.id || model.placeId,
         now,
         refresh: "PT12H",
     });
 }
+
+function detailsToIcs(place, now = new Date()) {
+    return modelToIcs(googlePlaceToWaterfallModel(place), now);
+}
+
+// ---------- HTTP routing, CORS, and rate limiting ----------
 
 function clientIp(req) {
     const fastly = req.headers["fastly-client-ip"];
@@ -118,15 +349,15 @@ function clientIp(req) {
     return req.ip || "unknown";
 }
 
-function applyCors(req, res, isResolve) {
+function applyCors(req, res, isRestrictedJson) {
     const origin = req.headers.origin;
-    if (!isResolve) {
+    if (!isRestrictedJson) {
         res.setHeader("Access-Control-Allow-Origin", "*");
         res.setHeader("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS");
         return true;
     }
-    if (!origin) return true; // non-browser or same-origin navigation
-    if (ALLOWED_RESOLVE_ORIGINS.has(origin)) {
+    if (!origin) return true;
+    if (ALLOWED_ORIGINS.has(origin)) {
         res.setHeader("Access-Control-Allow-Origin", origin);
         res.setHeader("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS");
         res.setHeader("Vary", "Origin");
@@ -148,16 +379,15 @@ exports.hours = onRequest(
         res.setHeader("X-Frame-Options", "DENY");
         res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
 
-        if (req.url && req.url.length > 512) {
+        if (req.url && req.url.length > 768) {
             send(res, 414, "text/plain; charset=utf-8", "URI Too Long");
             return;
         }
 
-        // Hosting rewrites keep the /hours prefix; direct function URLs do not.
         const path = req.path.replace(/^\/hours(?=\/|$)/, "");
-        const isResolve = path === "/resolve";
+        const isJsonApi = path === "/resolve" || path === "/place" || path === "/mapkit-token";
 
-        if (!applyCors(req, res, isResolve)) {
+        if (!applyCors(req, res, isJsonApi)) {
             send(res, 403, "application/json", { error: "Origin not allowed" });
             return;
         }
@@ -173,8 +403,53 @@ exports.hours = onRequest(
         const ip = clientIp(req);
 
         try {
-            if (isResolve) {
-                if (!resolveLimiter.allow(ip)) {
+            if (path === "/mapkit-token") {
+                if (!apiLimiter.allow(`mk:${ip}`)) {
+                    res.setHeader("Retry-After", "60");
+                    send(res, 429, "application/json", { error: "Too many requests" });
+                    return;
+                }
+                const privateKeyPem = process.env.MAPKIT_PRIVATE_KEY || "";
+                const teamId = process.env.MAPKIT_TEAM_ID || "H6PKD5RFCR";
+                const keyId = process.env.MAPKIT_KEY_ID || "DSDQQ78D7V";
+                const reqOrigin = req.headers.origin;
+                const tokenOrigin = reqOrigin && ALLOWED_ORIGINS.has(reqOrigin) ? reqOrigin : "https://9-5.app";
+                const token = signMapKitToken({ teamId, keyId, privateKeyPem, origin: tokenOrigin, ttlSec: 3600 });
+                if (!token) {
+                    send(res, 404, "application/json", { error: "MapKit not configured" });
+                    return;
+                }
+                send(res, 200, "application/json", { token }, "public, max-age=1500, s-maxage=1500");
+                return;
+            }
+
+            if (path === "/place") {
+                if (!apiLimiter.allow(`pl:${ip}`)) {
+                    res.setHeader("Retry-After", "60");
+                    send(res, 429, "application/json", { error: "Too many requests" });
+                    return;
+                }
+                const name = HC.clean(req.query.name).slice(0, 140);
+                const address = HC.clean(req.query.address).slice(0, 200);
+                const placeId = HC.clean(req.query.placeId).slice(0, 300);
+                const lat = req.query.lat !== undefined ? Number(req.query.lat) : NaN;
+                const lng = req.query.lng !== undefined ? Number(req.query.lng) : NaN;
+                if (!placeId && name.length < 2) {
+                    send(res, 400, "application/json", { error: "Missing name or placeId" });
+                    return;
+                }
+                const result = await resolvePlaceWaterfall({ name, address, lat, lng, placeId });
+                if (!result) {
+                    send(res, 404, "application/json", { error: "Place not found" });
+                    return;
+                }
+                // Cache 30 days at Cloudflare edge / KV, 24h in browser
+                send(res, 200, "application/json", result, "public, max-age=86400, s-maxage=2592000");
+                return;
+            }
+
+            if (path === "/resolve") {
+                if (!apiLimiter.allow(`rs:${ip}`)) {
                     res.setHeader("Retry-After", "60");
                     send(res, 429, "application/json", { error: "Too many requests" });
                     return;
@@ -184,25 +459,52 @@ exports.hours = onRequest(
                     send(res, 400, "application/json", { error: "Invalid q" });
                     return;
                 }
-                const placeId = await resolvePlaceId(q);
+                // Try HERE first when available so /resolve can return a HERE feed ID without hitting Google
+                if (process.env.HERE_API_KEY) {
+                    try {
+                        const hereHit = await lookupHerePlace({ name: q, address: "", lat: NaN, lng: NaN });
+                        if (hereHit?.feedId) {
+                            send(res, 200, "application/json", { placeId: hereHit.feedId }, "public, max-age=86400, s-maxage=2592000");
+                            return;
+                        }
+                    } catch { /* fall through to Google IDs-only search */ }
+                }
+                const placeId = await resolveGooglePlaceId(q, NaN, NaN);
                 if (!placeId) {
                     send(res, 404, "application/json", { error: "Place not found" });
                     return;
                 }
-                send(res, 200, "application/json", { placeId }, "public, max-age=86400");
+                send(res, 200, "application/json", { placeId }, "public, max-age=86400, s-maxage=2592000");
                 return;
             }
 
             const m = /^\/([^/]+)\.ics$/.exec(path);
-            if (m && PLACE_ID_RE.test(m[1])) {
+            if (m) {
+                const rawId = decodeURIComponent(m[1]);
                 if (!icsLimiter.allow(ip)) {
                     res.setHeader("Retry-After", "60");
                     send(res, 429, "text/plain; charset=utf-8", "Too Many Requests");
                     return;
                 }
-                const ics = detailsToIcs(await getDetails(m[1]));
-                send(res, 200, "text/calendar; charset=utf-8", ics, "public, max-age=3600, s-maxage=86400");
-                return;
+                if (OSM_ID_RE.test(rawId)) {
+                    const osmModel = await getOsmDetailsById(rawId);
+                    if (!osmModel) {
+                        send(res, 404, "text/plain; charset=utf-8", "Place not found");
+                        return;
+                    }
+                    send(res, 200, "text/calendar; charset=utf-8", modelToIcs(osmModel), "public, max-age=3600, s-maxage=604800");
+                    return;
+                }
+                if (HERE_ID_RE.test(rawId)) {
+                    const hereModel = await getHereDetailsById(rawId);
+                    send(res, 200, "text/calendar; charset=utf-8", modelToIcs(hereModel), "public, max-age=3600, s-maxage=604800");
+                    return;
+                }
+                if (GOOGLE_ID_RE.test(rawId)) {
+                    const ics = detailsToIcs(await getGoogleDetails(rawId));
+                    send(res, 200, "text/calendar; charset=utf-8", ics, "public, max-age=3600, s-maxage=604800");
+                    return;
+                }
             }
 
             send(res, 404, "text/plain; charset=utf-8", "Not Found");
@@ -219,4 +521,4 @@ exports.hours = onRequest(
     },
 );
 
-exports._test = { detailsToIcs, ALLOWED_RESOLVE_ORIGINS };
+exports._test = { detailsToIcs, ALLOWED_RESOLVE_ORIGINS: ALLOWED_ORIGINS };

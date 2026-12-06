@@ -17,7 +17,7 @@ const STORAGE_KEY = "hours_prefs_v1";
 const GOOGLE_CACHE_KEY = "hours_google_cache_v1";
 const VISIBLE_DAYS = 7;
 const MAX_OFFSET = 21; // 4 weeks total (current + 3 ahead)
-const PLACE_ID_RE = /^[A-Za-z0-9_-]{10,300}$/;
+const PLACE_ID_RE = /^[A-Za-z0-9:_-]{8,300}$/;
 // Fastest reliable Overpass mirror first, with automatic fallback.
 const OVERPASS_ENDPOINTS = [
     "https://overpass.kumi.systems/api/interpreter",
@@ -536,7 +536,10 @@ async function searchGoogleCandidates(query, lat, lng) {
 
 // ---------- Map, POI pins, and click-anywhere place selection ----------
 
-let mapMode = "osm"; // "google" or "osm"
+let mapMode = "osm"; // "apple", "google", or "osm"
+let amap = null;
+let amarker = null;
+let asearch = null;
 let gmap = null;
 let gmarker = null;
 let GMarkerClass = null;
@@ -555,6 +558,10 @@ function setMapStatus(text) {
 }
 
 function getMapCenter() {
+    if (mapMode === "apple" && amap) {
+        const c = amap.center;
+        return c ? { lat: c.latitude, lng: c.longitude } : null;
+    }
     if (mapMode === "google" && gmap) {
         const c = gmap.getCenter();
         return c ? { lat: c.lat(), lng: c.lng() } : null;
@@ -583,6 +590,14 @@ function getMapViewbox() {
 
 function focusPin(lat, lng, pan = true) {
     if (!Number.isFinite(lat) || !Number.isFinite(lng)) return;
+    if (mapMode === "apple" && amap && globalThis.mapkit) {
+        const coord = new mapkit.Coordinate(lat, lng);
+        if (amarker) amap.removeAnnotation(amarker);
+        amarker = new mapkit.MarkerAnnotation(coord, { color: "#2d6a4f" });
+        amap.addAnnotation(amarker);
+        if (pan) amap.setCenterAnimated(coord, true);
+        return;
+    }
     if (mapMode === "google" && gmap) {
         if (gmarker) gmarker.position = { lat, lng };
         else if (GMarkerClass) gmarker = new GMarkerClass({ map: gmap, position: { lat, lng } });
@@ -598,6 +613,34 @@ function focusPin(lat, lng, pan = true) {
         selectedMarker.setLatLng([lat, lng]);
     }
     if (pan) map.panTo([lat, lng]);
+}
+
+async function fetchBackendPlace({ name = "", address = "", lat, lng, placeId = "" }) {
+    const base = HC.sanitizeHttpsUrl(CONFIG.backendUrl).replace(/\/+$/, "");
+    if (!base) return null;
+    const qs = new URLSearchParams();
+    if (placeId) qs.set("placeId", placeId);
+    if (name) qs.set("name", name.slice(0, 140));
+    if (address) qs.set("address", address.slice(0, 200));
+    if (Number.isFinite(lat) && Number.isFinite(lng)) {
+        qs.set("lat", lat.toFixed(6));
+        qs.set("lng", lng.toFixed(6));
+    }
+    const res = await fetch(`${base}/hours/place?${qs}`);
+    if (!res.ok) return null;
+    const d = await res.json();
+    if (!d || !Array.isArray(d.days)) return null;
+    return {
+        placeId: d.placeId || "",
+        name: d.name || name || "Place",
+        address: d.address || address || "",
+        businessStatus: d.businessStatus || "",
+        url: d.url || googleSearchUrl(d.name || name, d.address || address),
+        lat,
+        lng,
+        utcOffsetMinutes: Number.isFinite(d.utcOffsetMinutes) ? d.utcOffsetMinutes : null,
+        days: d.days.map((r) => (r == null ? undefined : r)),
+    };
 }
 
 function showNearbyChooser(choices) {
@@ -618,13 +661,13 @@ function showNearbyChooser(choices) {
 
 async function selectCandidate(item, { pan = true } = {}) {
     if (item.placeId && !item.osmKey) {
-        // Candidate came from Places search
         if (Number.isFinite(item.lat) && Number.isFinite(item.lng)) focusPin(item.lat, item.lng, pan);
         setMapStatus(`Loading ${item.name}…`);
         try {
-            const p = await fetchGooglePlaceById(item.placeId);
+            const p = (await fetchBackendPlace({ placeId: item.placeId, name: item.name, lat: item.lat, lng: item.lng })) ||
+                (await fetchGooglePlaceById(item.placeId));
             if (Number.isFinite(p.lat) && Number.isFinite(p.lng)) focusPin(p.lat, p.lng, false);
-            savePrefs({ placeId: p.placeId });
+            if (p.placeId) savePrefs({ placeId: p.placeId });
             setPlace(p);
             setMapStatus(p.name);
         } catch (err) {
@@ -649,6 +692,25 @@ async function selectCandidate(item, { pan = true } = {}) {
         });
         setMapStatus(item.name);
         return;
+    }
+
+    // Try shared 30-day cached backend waterfall (OSM -> HERE -> Google) first
+    setMapStatus(`Loading ${item.name}…`);
+    try {
+        const backendHit = await fetchBackendPlace({
+            name: item.name,
+            address: item.address,
+            lat: item.lat,
+            lng: item.lng,
+        });
+        if (backendHit) {
+            if (backendHit.placeId) savePrefs({ placeId: backendHit.placeId });
+            setPlace(backendHit);
+            setMapStatus(backendHit.name);
+            return;
+        }
+    } catch (err) {
+        console.warn("Backend waterfall lookup error:", err);
     }
 
     if (CONFIG.mapsApiKey) {
@@ -917,11 +979,41 @@ function renderSearchOptions(items) {
     searchInput.setAttribute("aria-expanded", "true");
 }
 
+function searchAppleCandidates(query) {
+    return new Promise((resolve) => {
+        if (!asearch || !amap) {
+            resolve([]);
+            return;
+        }
+        asearch.search(query, (err, data) => {
+            if (err || !data?.places) {
+                resolve([]);
+                return;
+            }
+            resolve(data.places.slice(0, 6).map((p) => ({
+                applePlace: true,
+                name: p.name || "Place",
+                address: p.formattedAddress || "",
+                lat: p.coordinate?.latitude,
+                lng: p.coordinate?.longitude,
+            })));
+        }, { region: amap.region });
+    });
+}
+
 async function runSearch(query) {
     if (searchAbort) searchAbort.abort();
     searchAbort = new AbortController();
     const signal = searchAbort.signal;
     const center = getMapCenter();
+
+    if (mapMode === "apple" && asearch) {
+        const aItems = await searchAppleCandidates(query);
+        if (!signal.aborted && aItems.length) {
+            renderSearchOptions(aItems);
+            return;
+        }
+    }
 
     if (mapMode === "google" && CONFIG.mapsApiKey) {
         try {
@@ -1135,21 +1227,115 @@ async function initGoogleMap() {
     }
 }
 
+async function fetchMapKitToken() {
+    const base = HC.sanitizeHttpsUrl(CONFIG.backendUrl).replace(/\/+$/, "");
+    if (!base) return null;
+    try {
+        const res = await fetch(`${base}/hours/mapkit-token`);
+        if (!res.ok) return null;
+        const data = await res.json();
+        return data?.token || null;
+    } catch {
+        return null;
+    }
+}
+
+function loadAppleMapKitScript() {
+    if (globalThis.mapkit?.Map) return Promise.resolve();
+    return new Promise((resolve, reject) => {
+        const s = document.createElement("script");
+        s.src = "https://cdn.apple-mapkit.com/mk/5.x.x/mapkit.core.js";
+        s.crossOrigin = "anonymous";
+        s.dataset.libraries = "map,annotations,services";
+        s.dataset.callback = "__initAppleMapKit";
+        globalThis.__initAppleMapKit = () => resolve();
+        s.onerror = reject;
+        document.head.append(s);
+    });
+}
+
+async function initAppleMap(initialToken) {
+    mapMode = "apple";
+    await loadAppleMapKitScript();
+    mapkit.init({
+        authorizationCallback(done) {
+            if (initialToken) {
+                const tok = initialToken;
+                initialToken = null;
+                done(tok);
+                return;
+            }
+            fetchMapKitToken().then((t) => { if (t) done(t); });
+        },
+    });
+
+    const prefs = loadPrefs();
+    const startCenter = prefs.center || CONFIG.center;
+    const isDark = matchMedia("(prefers-color-scheme: dark)").matches;
+    const region = new mapkit.CoordinateRegion(
+        new mapkit.Coordinate(startCenter.lat, startCenter.lng),
+        new mapkit.CoordinateSpan(0.012, 0.012),
+    );
+    const opts = {
+        region,
+        colorScheme: isDark ? mapkit.Map.ColorSchemes.Dark : mapkit.Map.ColorSchemes.Light,
+        showsMapTypeControl: false,
+        showsCompass: mapkit.FeatureVisibility.Adaptive,
+    };
+    if (mapkit.MapFeatureType?.PointOfInterest) {
+        opts.selectableFeatures = [mapkit.MapFeatureType.PointOfInterest];
+    }
+    amap = new mapkit.Map("map", opts);
+    asearch = new mapkit.Search();
+
+    matchMedia("(prefers-color-scheme: dark)").addEventListener("change", (e) => {
+        if (amap) amap.colorScheme = e.matches ? mapkit.Map.ColorSchemes.Dark : mapkit.Map.ColorSchemes.Light;
+    });
+
+    amap.addEventListener("select", (e) => {
+        const ann = e.annotation;
+        if (!ann || ann === amarker) return;
+        const name = ann.title || ann.name || "";
+        const lat = ann.coordinate?.latitude;
+        const lng = ann.coordinate?.longitude;
+        if (!name || !Number.isFinite(lat)) return;
+        const address = ann.subtitle || "";
+        selectCandidate({ name, address, lat, lng }, { pan: false });
+    });
+
+    amap.addEventListener("region-change-end", () => {
+        const c = amap.center;
+        if (c) savePrefs({ center: { lat: c.latitude, lng: c.longitude } });
+    });
+}
+
 async function initMap() {
     const params = new URLSearchParams(location.search);
-    const forceOsm = params.get("map") === "osm";
-    if (!CONFIG.mapsApiKey || forceOsm) {
-        await initOsmMap();
-    } else {
-        await initGoogleMap();
+    const modeParam = params.get("map");
+
+    if (modeParam !== "google" && modeParam !== "osm") {
+        const mkToken = await fetchMapKitToken();
+        if (mkToken) {
+            try {
+                await initAppleMap(mkToken);
+            } catch (err) {
+                console.warn("Apple MapKit JS failed, falling back:", err);
+                amap = null;
+            }
+        }
+    }
+
+    if (!amap) {
+        if (!CONFIG.mapsApiKey || modeParam === "osm") {
+            await initOsmMap();
+        } else {
+            await initGoogleMap();
+        }
     }
 
     const requested = params.get("place") || loadPrefs().placeId;
-    if (requested && PLACE_ID_RE.test(requested) && CONFIG.mapsApiKey) {
-        fetchGooglePlaceById(requested).then((p) => {
-            if (Number.isFinite(p.lat) && Number.isFinite(p.lng)) focusPin(p.lat, p.lng, Boolean(params.get("place")));
-            setPlace(p);
-        }).catch((err) => console.error("Initial place lookup failed:", err));
+    if (requested && PLACE_ID_RE.test(requested)) {
+        selectCandidate({ placeId: requested, name: "place" }, { pan: Boolean(params.get("place")) });
     }
 }
 
@@ -1164,7 +1350,12 @@ $("locateBtn").addEventListener("click", () => {
         (pos) => {
             const lat = pos.coords.latitude;
             const lng = pos.coords.longitude;
-            if (mapMode === "google" && gmap) {
+            if (mapMode === "apple" && amap && globalThis.mapkit) {
+                amap.setRegionAnimated(new mapkit.CoordinateRegion(
+                    new mapkit.Coordinate(lat, lng),
+                    new mapkit.CoordinateSpan(0.01, 0.01),
+                ), true);
+            } else if (mapMode === "google" && gmap) {
                 gmap.panTo({ lat, lng });
                 gmap.setZoom(16);
             } else if (map) {
