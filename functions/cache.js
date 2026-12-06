@@ -1,6 +1,6 @@
 "use strict";
-// Small in-memory TTL cache with in-flight request de-duplication
-// (same approach as sunblock's functions).
+// In-memory TTL cache, in-flight request deduplication, per-IP fixed-window
+// rate limiter, and UTC-day upstream call budget.
 
 class TtlCache {
     constructor(maxEntries = 256) {
@@ -43,4 +43,46 @@ async function getOrFetch(cache, inFlight, key, ttlMs, fetcher) {
     return promise;
 }
 
-module.exports = { TtlCache, getOrFetch };
+class RateLimiter {
+    constructor({ windowMs, max, maxKeys = 4096 }) {
+        this.windowMs = windowMs;
+        this.max = max;
+        this.maxKeys = maxKeys;
+        this.hits = new Map();
+    }
+
+    allow(key, now = Date.now()) {
+        const cur = this.hits.get(key);
+        if (!cur || cur.resetAt <= now) {
+            if (this.hits.size >= this.maxKeys) {
+                this.hits.delete(this.hits.keys().next().value);
+            }
+            this.hits.set(key, { count: 1, resetAt: now + this.windowMs });
+            return true;
+        }
+        if (cur.count >= this.max) return false;
+        cur.count += 1;
+        return true;
+    }
+}
+
+class DailyBudget {
+    constructor(maxPerUtcDay) {
+        this.max = maxPerUtcDay;
+        this.day = "";
+        this.count = 0;
+    }
+
+    consume(now = new Date()) {
+        const utcDay = now.toISOString().slice(0, 10);
+        if (utcDay !== this.day) {
+            this.day = utcDay;
+            this.count = 0;
+        }
+        if (this.count >= this.max) return false;
+        this.count += 1;
+        return true;
+    }
+}
+
+module.exports = { TtlCache, getOrFetch, RateLimiter, DailyBudget };

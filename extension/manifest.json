@@ -1,8 +1,14 @@
 {
     "manifest_version": 3,
-    "name": "Maps Hours to Calendar",
-    "version": "0.1.0",
-    "description": "Adds an \"Add hours to calendar\" button to Google Maps place pages for Apple Calendar and Google Calendar.",
+    "name": "9–5: Maps Hours to Calendar",
+    "version": "0.2.0",
+    "description": "Replaces \"Nearby\" on Google Maps place pages with \"Add hours to calendar\" for Apple Calendar and Google Calendar.",
+    "homepage_url": "https://9-5.app",
+    "icons": {
+        "16": "icons/icon-16.png",
+        "48": "icons/icon-48.png",
+        "128": "icons/icon-128.png"
+    },
     "content_scripts": [
         {
             "matches": ["https://www.google.com/maps/*"],
@@ -12,7 +18,7 @@
     ],
     "browser_specific_settings": {
         "gecko": {
-            "id": "maps-hours-calendar@cwmoriarty.com",
+            "id": "extension@9-5.app",
             "strict_min_version": "128.0",
             "data_collection_permissions": {
                 "required": ["none"]

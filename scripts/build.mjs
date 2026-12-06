@@ -17,7 +17,7 @@ for (const target of ["chrome", "firefox"]) {
     const m = structuredClone(manifest);
     if (target === "chrome") delete m.browser_specific_settings;
     writeFileSync(path.join(out, "manifest.json"), JSON.stringify(m, null, 4) + "\n");
-    const zip = path.join(dist, `maps-hours-calendar-${target}-${manifest.version}.zip`);
+    const zip = path.join(dist, `9-5-${target}-${manifest.version}.zip`);
     execFileSync("zip", ["-qr", zip, "."], { cwd: out });
     console.log(`built ${path.relative(root, zip)}`);
 }

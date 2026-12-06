@@ -1,6 +1,8 @@
-# Maps Hours to Calendar
+# 9–5 (`9-5.app`)
 
-A Chrome and Firefox extension that replaces the **Nearby** button on Google Maps place pages (`https://www.google.com/maps/place/*`) with **Add hours to calendar**. Clicking it opens a dialog that shows the parsed hours and offers **Apple Calendar** or **Google Calendar**.
+Live demo: **https://9-5.app** · Dev preview: **https://cwmoriarty.com/9-5/**
+
+A web app and Chrome/Firefox extension that adds opening hours for any place to **Apple Calendar** or **Google Calendar** as repeating weekly events marked *Free* (`TRANSP:TRANSPARENT`).
 
 ## How it works today (file mode)
 

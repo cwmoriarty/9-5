@@ -26,9 +26,10 @@
     const TIME = String.raw`(?:noon|midnight|\d{1,2}(?:[:.]\d{2})?(?:\s*[ap]\.?\s*m\.?)?)`;
     const RANGE_RE = new RegExp(`(${TIME})\\s*(?:–|-|to|until)\\s*(${TIME})`, "gi");
 
-    /** Normalize the odd whitespace and dash characters Google Maps uses. */
+    /** Normalize the odd whitespace and dash characters Google Maps uses, stripping control chars. */
     function clean(s) {
         return String(s == null ? "" : s)
+            .replace(/[\x00-\x1f\x7f]/g, " ")
             .replace(/[\u00a0\u2007\u2009\u202f]/g, " ")
             .replace(/[\u2010-\u2015\u2212]/g, "–")
             .replace(/\s+/g, " ")
@@ -190,13 +191,29 @@
         return [1, 2, 3, 4, 5, 6, 0].map((d) => `${DAY_NAMES[d]}: ${formatDay(days[d])}`);
     }
 
+    const TZ_CHARS_RE = /^[A-Za-z0-9_+-]+(?:\/[A-Za-z0-9_+-]+)*$/;
+    const REFRESH_RE = /^PT\d{1,4}[HMS]$/;
+
     function isValidTimeZone(tz) {
-        if (!tz || typeof tz !== "string") return false;
+        if (!tz || typeof tz !== "string" || tz.length > 64 || !TZ_CHARS_RE.test(tz)) return false;
         try {
             new Intl.DateTimeFormat("en-US", { timeZone: tz });
             return true;
         } catch {
             return false;
+        }
+    }
+
+    /** Return a clean https:// URL with no whitespace or control chars, or "". */
+    function sanitizeHttpsUrl(value) {
+        if (!value || typeof value !== "string") return "";
+        const trimmed = value.trim();
+        if (!trimmed || trimmed.length > 500 || /[\x00-\x20\x7f]/.test(trimmed)) return "";
+        try {
+            const u = new URL(trimmed);
+            return u.protocol === "https:" ? u.toString() : "";
+        } catch {
+            return "";
         }
     }
 
@@ -278,29 +295,31 @@
      *   refresh: optional ISO duration (e.g. "PT12H") for subscribed feeds.
      */
     function buildIcs(opts) {
-        const name = clean(opts.name) || "Place";
+        const name = clean(opts.name).slice(0, 160) || "Place";
+        const address = clean(opts.address).slice(0, 240);
+        const safeUrl = sanitizeHttpsUrl(opts.url);
         const timeZone = isValidTimeZone(opts.timeZone) ? opts.timeZone : "UTC";
         const now = opts.now || new Date();
-        const key = opts.key || `${name}|${opts.address || ""}`;
+        const key = String(opts.key || `${name}|${address}`);
         const today = localToday(now, timeZone);
         const todayDow = new Date(Date.UTC(today.y, today.m - 1, today.d)).getUTCDay();
         const asOf = `${today.y}-${String(today.m).padStart(2, "0")}-${String(today.d).padStart(2, "0")}`;
         const description = [
-            `Opening hours from Google Maps as of ${asOf}:`,
+            `Opening hours as of ${asOf}:`,
             ...formatWeek(opts.days),
-            ...(opts.url ? ["", opts.url] : []),
+            ...(safeUrl ? ["", safeUrl] : []),
         ].join("\n");
 
         const lines = [
             "BEGIN:VCALENDAR",
             "VERSION:2.0",
-            "PRODID:-//cwmoriarty//Maps Hours Calendar//EN",
+            "PRODID:-//9-5.app//9-5//EN",
             "CALSCALE:GREGORIAN",
             "METHOD:PUBLISH",
             `X-WR-CALNAME:${escapeText(`${name} hours`)}`,
             `X-WR-TIMEZONE:${timeZone}`,
         ];
-        if (opts.refresh) {
+        if (opts.refresh && REFRESH_RE.test(opts.refresh)) {
             lines.push(`REFRESH-INTERVAL;VALUE=DURATION:${opts.refresh}`, `X-PUBLISHED-TTL:${opts.refresh}`);
         }
 
@@ -314,16 +333,16 @@
             const byday = g.days.map((d) => BYDAY[d]).join(",");
             lines.push(
                 "BEGIN:VEVENT",
-                `UID:${hash(key)}-${byday.replace(/,/g, "")}-${g.start}-${g.end}@hours.cwmoriarty.com`,
+                `UID:${hash(key)}-${byday.replace(/,/g, "")}-${g.start}-${g.end}@9-5.app`,
                 `DTSTAMP:${icsUtc(now)}`,
                 `DTSTART;TZID=${timeZone}:${icsLocal(base, g.start)}`,
                 `DTEND;TZID=${timeZone}:${icsLocal(base, g.end)}`,
                 `RRULE:FREQ=WEEKLY;BYDAY=${byday}`,
                 `SUMMARY:${escapeText(`${name} open`)}`,
             );
-            if (opts.address) lines.push(`LOCATION:${escapeText(clean(opts.address))}`);
+            if (address) lines.push(`LOCATION:${escapeText(address)}`);
             lines.push(`DESCRIPTION:${escapeText(description)}`);
-            if (opts.url && /^https:\/\//.test(opts.url)) lines.push(`URL:${opts.url}`);
+            if (safeUrl) lines.push(`URL:${safeUrl}`);
             lines.push("TRANSP:TRANSPARENT", "END:VEVENT");
         }
         lines.push("END:VCALENDAR");
@@ -341,6 +360,7 @@
         formatDay,
         formatWeek,
         isValidTimeZone,
+         sanitizeHttpsUrl,
         offsetToTimeZone,
         buildIcs,
         slugify,

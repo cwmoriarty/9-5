@@ -1,11 +1,10 @@
 /*
- * Extension settings.
+ * 9–5 extension settings (https://9-5.app).
  *
- * backendUrl: leave empty to download an .ics file (current behavior).
- * Set it to the Firebase Hosting origin (for example "https://hours-calendar.web.app")
- * to subscribe instead: Apple gets a webcal:// link and Google gets
+ * backendUrl: leave empty to download an .ics file.
+ * When set to the 9–5 origin, Apple gets a webcal:// link and Google gets
  * https://calendar.google.com/calendar/r?cid=webcal://...
  */
 globalThis.HoursCalConfig = {
-    backendUrl: "https://hours-calendar-516220.web.app",
+    backendUrl: "https://9-5.app",
 };

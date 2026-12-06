@@ -243,10 +243,13 @@ $("inspectorClose").addEventListener("click", () => {
 
 // ---------- Calendar links ----------
 
+const PLACE_ID_RE = /^[A-Za-z0-9_-]{10,300}$/;
+
 function feedUrls() {
-    if (!CONFIG.backendUrl || !state.place.placeId) return null;
-    const https = `${CONFIG.backendUrl.replace(/\/+$/, "")}/hours/${encodeURIComponent(state.place.placeId)}.ics`;
-    return { https, webcal: https.replace(/^https?:/, "webcal:") };
+    const base = HC.sanitizeHttpsUrl(CONFIG.backendUrl).replace(/\/+$/, "");
+    if (!base || !PLACE_ID_RE.test(state.place.placeId || "")) return null;
+    const https = `${base}/hours/${encodeURIComponent(state.place.placeId)}.ics`;
+    return { https, webcal: https.replace(/^https:/, "webcal:") };
 }
 
 function buildIcsText() {
@@ -294,7 +297,7 @@ function syncLinks() {
     dl.href = dataUrl;
     dl.download = filename;
     const mapsLink = $("mapsLink");
-    mapsLink.href = place.url;
+    mapsLink.href = HC.sanitizeHttpsUrl(place.url) || "https://www.openstreetmap.org";
     mapsLink.textContent = place.source === "google" ? "Open in Google Maps" : "Open in OpenStreetMap";
     $("actionNote").textContent = "";
 }
@@ -368,7 +371,7 @@ document.addEventListener("keydown", (e) => {
 function setPlace(place) {
     state.place = place;
     state.dayOffset = 0;
-    document.title = `${place.name} hours — Hours${CONFIG.env ? ` (${CONFIG.env})` : ""}`;
+    document.title = `${place.name} — 9–5${CONFIG.env ? ` (${CONFIG.env})` : ""}`;
     $("calSyncStatus").dataset.state = "synced";
     $("calSyncText").textContent = "";
     syncLinks();

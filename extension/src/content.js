@@ -18,9 +18,11 @@
 
     // ---------- Button injection ----------
 
+    const PLACE_ID_RE = /^[A-Za-z0-9_-]{10,300}$/;
+
     function isPlacePage() {
-        // Substring match so test/fixture/maps/place/ also works when served locally.
-        return location.pathname.includes("/maps/place/");
+        if (location.pathname.startsWith("/maps/place/")) return true;
+        return location.origin === "http://127.0.0.1:8791" && location.pathname.includes("/maps/place/");
     }
 
     function findNearby() {
@@ -179,15 +181,16 @@
     }
 
     async function resolveFeed(place) {
-        const base = CONFIG.backendUrl.replace(/\/+$/, "");
-        const q = new URLSearchParams({ q: [place.name, place.address].filter(Boolean).join(", ") });
+        const base = HC.sanitizeHttpsUrl(CONFIG.backendUrl).replace(/\/+$/, "");
+        if (!base) throw new Error("Invalid backend URL");
+        const q = new URLSearchParams({ q: [place.name, place.address].filter(Boolean).join(", ").slice(0, 200) });
         if (place.ftid) q.set("ftid", place.ftid);
         const res = await fetch(`${base}/hours/resolve?${q}`);
         if (!res.ok) throw new Error(`Lookup failed (HTTP ${res.status})`);
         const { placeId } = await res.json();
-        if (!placeId) throw new Error("Place not found");
+        if (!placeId || !PLACE_ID_RE.test(placeId)) throw new Error("Place not found");
         const https = `${base}/hours/${encodeURIComponent(placeId)}.ics`;
-        return { https, webcal: https.replace(/^https?:/, "webcal:") };
+        return { https, webcal: https.replace(/^https:/, "webcal:") };
     }
 
     // ---------- Dialog ----------
@@ -281,7 +284,7 @@
 
         const rows = [1, 2, 3, 4, 5, 6, 0].map((d) =>
             el("tr", {}, el("td", {}, HC.DAY_NAMES[d]), el("td", {}, HC.formatDay(place.week.days[d]))));
-        const subscribe = Boolean(CONFIG.backendUrl);
+        const subscribe = Boolean(HC.sanitizeHttpsUrl(CONFIG.backendUrl));
         const tzInput = el("input", {
             id: "hourscal-tz", list: "hourscal-tz-list", spellcheck: "false",
             value: Intl.DateTimeFormat().resolvedOptions().timeZone,
@@ -302,14 +305,14 @@
                     note.textContent = "Looking up place…";
                     const feed = await resolveFeed(place);
                     if (target === "apple") location.href = feed.webcal;
-                    else window.open(`https://calendar.google.com/calendar/r?cid=${encodeURIComponent(feed.webcal)}`, "_blank", "noopener");
+                    else window.open(`https://calendar.google.com/calendar/r?cid=${encodeURIComponent(feed.webcal)}`, "_blank", "noopener,noreferrer");
                     note.textContent = "Opened your calendar app.";
                     return;
                 }
                 const tz = tzInput.value.trim();
                 if (!HC.isValidTimeZone(tz)) throw new Error(`Unknown time zone "${tz}"`);
                 downloadIcs(buildFile(place, tz), `${HC.slugify(place.name)}-hours.ics`);
-                if (target === "google") window.open(GOOGLE_IMPORT_URL, "_blank", "noopener");
+                if (target === "google") window.open(GOOGLE_IMPORT_URL, "_blank", "noopener,noreferrer");
                 note.textContent = target === "google"
                     ? "Downloaded. In the Google Calendar tab, choose the file under Import."
                     : "Downloaded. Open the file to add it to Apple Calendar.";
