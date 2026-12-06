@@ -7,5 +7,5 @@
  * https://calendar.google.com/calendar/r?cid=webcal://...
  */
 globalThis.HoursCalConfig = {
-    backendUrl: "",
+    backendUrl: "https://hours-calendar-516220.web.app",
 };
