@@ -23,7 +23,7 @@ const OVERPASS_ENDPOINTS = [
     "https://overpass.kumi.systems/api/interpreter",
     "https://overpass-api.de/api/interpreter",
 ];
-const PLACES_FIELDS = "id,displayName,formattedAddress,location,regularOpeningHours,utcOffsetMinutes,googleMapsUri";
+const PLACES_FIELDS = "id,displayName,formattedAddress,location,businessStatus,regularOpeningHours,utcOffsetMinutes,googleMapsUri";
 const POI_TAG_FILTER = '[~"^(shop|amenity|tourism|leisure|craft|office|healthcare)$"~"."]["amenity"!~"^(parking|parking_space|bench|waste_basket|bicycle_parking|shelter|toilets|post_box|fountain|recycling|drinking_water|vending_machine)$"]';
 
 function googleSearchUrl(name, address) {
@@ -205,7 +205,15 @@ function renderStatus(now) {
     const sub = $("placeSubline");
     sub.replaceChildren();
     const status = openStatus(place.days, now.weekday, now.minutes);
-    if (status.open) {
+    if (place.businessStatus === "CLOSED_PERMANENTLY") {
+        const s = el("span", null, "Permanently closed");
+        s.dataset.open = "false";
+        sub.append(s);
+    } else if (place.businessStatus === "CLOSED_TEMPORARILY") {
+        const s = el("span", null, "Temporarily closed");
+        s.dataset.open = "false";
+        sub.append(s);
+    } else if (status.open) {
         const s = el("span", null, "Open now");
         s.dataset.open = "true";
         sub.append(s, status.closes == null ? "" : ` · closes ${longTime(status.closes)}`);
@@ -432,11 +440,14 @@ function googlePlaceToModel(g) {
         placeId: g.id,
         name,
         address,
+        businessStatus: g.businessStatus || "",
         url: g.googleMapsUri || googleSearchUrl(name, address),
         lat: g.location?.latitude,
         lng: g.location?.longitude,
         utcOffsetMinutes: Number.isFinite(g.utcOffsetMinutes) ? g.utcOffsetMinutes : null,
-        days: HC.periodsToDays(periods),
+        days: g.businessStatus === "CLOSED_PERMANENTLY"
+            ? Array.from({ length: 7 }, () => [])
+            : HC.periodsToDays(periods),
     };
 }
 
@@ -475,19 +486,32 @@ async function fetchGoogleFallback(query, lat, lng) {
     return model;
 }
 
-async function fetchGoogleNearbyAtPoint(lat, lng, radiusMeters) {
-    if (!CONFIG.mapsApiKey) return null;
+const EXCLUDED_NEARBY_TYPES = ["bus_stop", "transit_station", "transit_stop", "parking", "atm"];
+
+async function fetchGoogleNearbyCandidates(lat, lng, radiusMeters) {
+    if (!CONFIG.mapsApiKey) return [];
     const search = await googlePlacesFetch("https://places.googleapis.com/v1/places:searchNearby", {
         method: "POST",
         body: {
             locationRestriction: { circle: { center: { latitude: lat, longitude: lng }, radius: radiusMeters } },
-            maxResultCount: 1,
+            excludedTypes: EXCLUDED_NEARBY_TYPES,
+            maxResultCount: 6,
             rankPreference: "DISTANCE",
         },
-        fieldMask: "places.id",
+        fieldMask: "places.id,places.displayName,places.formattedAddress,places.location",
     });
-    const placeId = search.places?.[0]?.id;
-    return placeId ? fetchGooglePlaceById(placeId) : null;
+    return (search.places || []).map((p) => {
+        const pLat = p.location?.latitude;
+        const pLng = p.location?.longitude;
+        return {
+            placeId: p.id,
+            name: p.displayName?.text || "Place",
+            address: p.formattedAddress || "",
+            lat: pLat,
+            lng: pLng,
+            dist: Number.isFinite(pLat) ? distanceMeters(lat, lng, pLat, pLng) : 0,
+        };
+    });
 }
 
 async function searchGoogleCandidates(query, lat, lng) {
@@ -515,6 +539,9 @@ async function searchGoogleCandidates(query, lat, lng) {
 let map;
 let selectedMarker;
 let poiLayer;
+let poiRenderer;
+let loadedBounds = null;
+let loadedPois = [];
 let overpassAbort = null;
 let overpassTimer = null;
 let clickLookupId = 0;
@@ -528,9 +555,27 @@ function focusPin(lat, lng, pan = true) {
     if (!selectedMarker) {
         selectedMarker = L.marker([lat, lng]).addTo(map);
     } else {
+        selectedMarker.closePopup();
+        selectedMarker.unbindPopup();
         selectedMarker.setLatLng([lat, lng]);
     }
     if (pan) map.panTo([lat, lng]);
+}
+
+function showNearbyChooser(choices) {
+    if (!selectedMarker || choices.length < 2) return;
+    const wrap = el("div", "pin-chooser");
+    wrap.append(el("div", "pin-chooser-title", "Places at this spot"));
+    for (const c of choices.slice(0, 6)) {
+        const btn = el("button", "pin-chooser-btn", c.name);
+        btn.type = "button";
+        btn.addEventListener("click", () => {
+            selectedMarker.closePopup();
+            selectCandidate(c, { pan: false });
+        });
+        wrap.append(btn);
+    }
+    selectedMarker.bindPopup(wrap, { closeButton: true, offset: [0, -24], maxWidth: 240 }).openPopup();
 }
 
 async function selectCandidate(item, { pan = true } = {}) {
@@ -641,108 +686,147 @@ async function fetchOverpass(query, outerSignal, timeoutMs = 4500) {
     throw lastErr;
 }
 
-/** Handle clicking directly anywhere on the map (including tile labels like "Back East"). */
+function dedupeCandidates(list) {
+    const seen = new Set();
+    const out = [];
+    for (const c of list) {
+        const key = (c.name || "").toLowerCase().replace(/[^a-z0-9]+/g, "");
+        if (!key || seen.has(key)) continue;
+        seen.add(key);
+        out.push(c);
+    }
+    return out;
+}
+
+/** Handle clicking directly anywhere on the map (including tile labels and multi-tenant buildings). */
 async function selectAtMapPoint(lat, lng) {
     const reqId = ++clickLookupId;
     focusPin(lat, lng, false);
-    setMapStatus("Finding place…");
 
     const zoom = map?.getZoom() || 16;
-    const radius = zoom >= 18 ? 30 : zoom >= 16 ? 45 : zoom >= 14 ? 80 : 150;
-    const aroundQuery = `[out:json][timeout:4];nwr(around:${radius},${lat.toFixed(6)},${lng.toFixed(6)})["name"]${POI_TAG_FILTER};out tags center 8;`;
-    const reverseUrl = `https://nominatim.openstreetmap.org/reverse?lat=${lat.toFixed(6)}&lon=${lng.toFixed(6)}&zoom=18&format=jsonv2&extratags=1&addressdetails=1`;
-
-    const [overpassRes, reverseRes] = await Promise.allSettled([
-        fetchOverpass(aroundQuery, null, 3500),
-        fetch(reverseUrl, { headers: { Accept: "application/json" } }).then((r) => (r.ok ? r.json() : null)),
-    ]);
-    if (reqId !== clickLookupId) return;
-
+    const radius = zoom >= 18 ? 42 : zoom >= 16 ? 60 : zoom >= 14 ? 95 : 160;
     const candidates = [];
-    if (overpassRes.status === "fulfilled") {
-        for (const raw of overpassRes.value.elements || []) {
-            const item = elementToOsmItem(raw);
-            if (item.name && Number.isFinite(item.lat) && Number.isFinite(item.lng)) {
-                item.dist = distanceMeters(lat, lng, item.lat, item.lng);
-                candidates.push(item);
-            }
-        }
-    }
-    if (reverseRes.status === "fulfilled" && reverseRes.value?.name) {
-        const r = reverseRes.value;
-        if (r.category && !["highway", "boundary", "place", "natural", "landuse"].includes(r.category)) {
-            const addr = r.address || {};
-            const street = [addr.house_number, addr.road].filter(Boolean).join(" ");
-            const city = addr.city || addr.town || addr.village || "";
-            const rLat = Number(r.lat);
-            const rLng = Number(r.lon);
-            candidates.push({
-                osmKey: `${r.osm_type}/${r.osm_id}`,
-                name: r.name,
-                address: [street, city, addr.state, addr.postcode].filter(Boolean).join(", "),
-                openingHours: r.extratags?.opening_hours || "",
-                lat: Number.isFinite(rLat) ? rLat : lat,
-                lng: Number.isFinite(rLng) ? rLng : lng,
-                dist: Number.isFinite(rLat) ? distanceMeters(lat, lng, rLat, rLng) : 0,
-            });
+
+    // 1. Instant 0ms check against already-loaded POIs in the current view
+    if (loadedBounds?.contains([lat, lng]) && loadedPois.length) {
+        for (const p of loadedPois) {
+            const dist = distanceMeters(lat, lng, p.lat, p.lng);
+            if (dist <= radius) candidates.push({ ...p, dist });
         }
     }
 
-    candidates.sort((a, b) => a.dist - b.dist);
-    if (candidates.length > 0) {
-        await selectCandidate(candidates[0], { pan: false });
-        return;
-    }
+    // 2. If view cache wasn't populated yet, run a fast bounded lookup
+    if (candidates.length === 0) {
+        setMapStatus("Finding place…");
+        const aroundQuery = `[out:json][timeout:3];nwr(around:${radius},${lat.toFixed(6)},${lng.toFixed(6)})["name"]${POI_TAG_FILTER};out tags center 8;`;
+        const reverseUrl = `https://nominatim.openstreetmap.org/reverse?lat=${lat.toFixed(6)}&lon=${lng.toFixed(6)}&zoom=18&format=jsonv2&extratags=1&addressdetails=1`;
+        const [overpassRes, reverseRes] = await Promise.allSettled([
+            fetchOverpass(aroundQuery, null, 1800),
+            fetch(reverseUrl, { headers: { Accept: "application/json" } }).then((r) => (r.ok ? r.json() : null)),
+        ]);
+        if (reqId !== clickLookupId) return;
 
-    // Nothing mapped at that spot in OSM — check nearby Places if available.
-    if (CONFIG.mapsApiKey) {
-        try {
-            const nearby = await fetchGoogleNearbyAtPoint(lat, lng, Math.min(radius, 50));
-            if (reqId !== clickLookupId) return;
-            if (nearby) {
-                if (Number.isFinite(nearby.lat) && Number.isFinite(nearby.lng)) {
-                    focusPin(nearby.lat, nearby.lng, false);
+        if (overpassRes.status === "fulfilled") {
+            for (const raw of overpassRes.value.elements || []) {
+                const item = elementToOsmItem(raw);
+                if (item.name && Number.isFinite(item.lat) && Number.isFinite(item.lng)) {
+                    candidates.push({ ...item, dist: distanceMeters(lat, lng, item.lat, item.lng) });
                 }
-                savePrefs({ placeId: nearby.placeId });
-                setPlace(nearby);
-                setMapStatus(nearby.name);
-                return;
             }
+        }
+        if (reverseRes.status === "fulfilled" && reverseRes.value?.name) {
+            const r = reverseRes.value;
+            if (r.category && !["highway", "boundary", "place", "natural", "landuse"].includes(r.category)) {
+                const addr = r.address || {};
+                const street = [addr.house_number, addr.road].filter(Boolean).join(" ");
+                const city = addr.city || addr.town || addr.village || "";
+                const rLat = Number(r.lat);
+                const rLng = Number(r.lon);
+                candidates.push({
+                    osmKey: `${r.osm_type}/${r.osm_id}`,
+                    name: r.name,
+                    address: [street, city, addr.state, addr.postcode].filter(Boolean).join(", "),
+                    openingHours: r.extratags?.opening_hours || "",
+                    lat: Number.isFinite(rLat) ? rLat : lat,
+                    lng: Number.isFinite(rLng) ? rLng : lng,
+                    dist: Number.isFinite(rLat) ? distanceMeters(lat, lng, rLat, rLng) : 0,
+                });
+            }
+        }
+    }
+
+    // 3. Also pull active nearby Places when OSM has nothing at that spot or multiple tenants share a building
+    if (CONFIG.mapsApiKey && candidates.length === 0) {
+        setMapStatus("Finding place…");
+        try {
+            const gNear = await fetchGoogleNearbyCandidates(lat, lng, Math.min(radius, 50));
+            if (reqId !== clickLookupId) return;
+            candidates.push(...gNear);
         } catch (err) {
             console.warn("Nearby lookup failed:", err);
         }
     }
 
-    setMapStatus("No business found at that spot — zoom in closer or use search");
+    candidates.sort((a, b) => a.dist - b.dist);
+    const unique = dedupeCandidates(candidates);
+    if (unique.length === 0) {
+        setMapStatus("No business found right there — zoom in closer or use search");
+        return;
+    }
+
+    await selectCandidate(unique[0], { pan: false });
+    if (reqId !== clickLookupId) return;
+
+    // If the top match was permanently closed (stale tile label like "Back East") or several places
+    // share the same building within 25m, offer a quick chooser popup right on the pin.
+    let choices = unique.filter((c) => c.dist <= 28);
+    if (state.place.businessStatus === "CLOSED_PERMANENTLY" && CONFIG.mapsApiKey) {
+        try {
+            const fresh = await fetchGoogleNearbyCandidates(lat, lng, 40);
+            if (reqId !== clickLookupId) return;
+            choices = dedupeCandidates([...fresh, ...choices]);
+        } catch { /* ignore */ }
+    }
+    if (choices.length >= 2 && (choices[0].dist > 8 || state.place.businessStatus === "CLOSED_PERMANENTLY")) {
+        showNearbyChooser(choices);
+    }
 }
 
 async function loadNearbyPois() {
     if (!map) return;
-    if (map.getZoom() < 16) {
+    if (map.getZoom() < 15) {
         poiLayer.clearLayers();
+        loadedBounds = null;
+        loadedPois = [];
         return;
     }
+    const viewBounds = map.getBounds();
+    if (loadedBounds && loadedBounds.contains(viewBounds)) return;
+
     if (overpassAbort) overpassAbort.abort();
     overpassAbort = new AbortController();
 
-    const b = map.getBounds();
-    const bbox = `${b.getSouth().toFixed(5)},${b.getWest().toFixed(5)},${b.getNorth().toFixed(5)},${b.getEast().toFixed(5)}`;
-    const query = `[out:json][timeout:6];nwr["name"]${POI_TAG_FILTER}(${bbox});out tags center 100;`;
+    const fetchBounds = viewBounds.pad(0.35);
+    const bbox = `${fetchBounds.getSouth().toFixed(5)},${fetchBounds.getWest().toFixed(5)},${fetchBounds.getNorth().toFixed(5)},${fetchBounds.getEast().toFixed(5)}`;
+    const query = `[out:json][timeout:6];nwr["name"]${POI_TAG_FILTER}(${bbox});out tags center 140;`;
 
     try {
         const data = await fetchOverpass(query, overpassAbort.signal, 4500);
         poiLayer.clearLayers();
         const isDark = matchMedia("(prefers-color-scheme: dark)").matches;
         const pinColor = isDark ? "#74c69d" : "#2d6a4f";
+        const nextPois = [];
         for (const raw of data.elements || []) {
             const item = elementToOsmItem(raw);
             if (!item.name || !Number.isFinite(item.lat) || !Number.isFinite(item.lng)) continue;
+            nextPois.push(item);
             const dot = L.circleMarker([item.lat, item.lng], {
-                radius: 5.5,
+                renderer: poiRenderer,
+                radius: 6,
                 color: "#ffffff",
                 weight: 1.5,
                 fillColor: pinColor,
-                fillOpacity: 0.9,
+                fillOpacity: 0.92,
             });
             dot.bindTooltip(item.name, { direction: "top", offset: [0, -6] });
             dot.on("click", (e) => {
@@ -751,9 +835,10 @@ async function loadNearbyPois() {
             });
             dot.addTo(poiLayer);
         }
+        loadedBounds = fetchBounds;
+        loadedPois = nextPois;
     } catch (err) {
         if (err.name === "AbortError") return;
-        // Clicking directly on the map still works even if bbox pins time out.
     }
 }
 
@@ -902,6 +987,7 @@ function initMap() {
         maxZoom: 19,
         attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>',
     }).addTo(map);
+    poiRenderer = L.canvas({ padding: 0.4, tolerance: 10 });
     poiLayer = L.layerGroup().addTo(map);
 
     map.on("click", (e) => {
@@ -911,7 +997,7 @@ function initMap() {
         const c = map.getCenter();
         savePrefs({ center: { lat: c.lat, lng: c.lng }, zoom: map.getZoom() });
         clearTimeout(overpassTimer);
-        overpassTimer = setTimeout(loadNearbyPois, 350);
+        overpassTimer = setTimeout(loadNearbyPois, 550);
     });
     loadNearbyPois();
 
