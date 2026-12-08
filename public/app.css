@@ -3,19 +3,65 @@
 .split {
   flex: 1;
   display: grid;
-  grid-template-columns: minmax(18rem, 1fr) minmax(0, 56rem);
+  grid-template-columns: minmax(0, 56rem) minmax(18rem, 1fr);
   min-height: 100dvh;
+  /* Size of the shrunken corner map: 25% of the viewport width and height. */
+  --mini-map-w: max(25vw, 18rem);
+  --mini-map-h: max(25vh, 13rem);
 }
 
-/* Map pane */
+/* Map pane (right side) */
 .map-pane {
   position: sticky;
   top: 0;
   height: 100dvh;
   display: flex;
   flex-direction: column;
-  border-inline-end: 1px solid var(--border);
+  border-inline-start: 1px solid var(--border);
   background: var(--toolbar);
+}
+
+.map-size-btn .icon-grow,
+.split[data-map-size="mini"] .map-size-btn .icon-shrink {
+  display: none;
+}
+
+.split[data-map-size="mini"] .map-size-btn .icon-grow {
+  display: block;
+}
+
+/* Shrunken map: floats in the bottom-right corner; the calendar takes the full width. */
+.split[data-map-size="mini"] {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.split[data-map-size="mini"] > main {
+  width: min(100%, 60rem);
+  justify-self: center;
+}
+
+.split[data-map-size="mini"] .map-pane {
+  position: fixed;
+  top: auto;
+  right: 1rem;
+  bottom: 1rem;
+  width: var(--mini-map-w);
+  height: var(--mini-map-h);
+  max-width: calc(100vw - 2rem);
+  max-height: calc(100dvh - 2rem);
+  border: 1px solid var(--border);
+  border-radius: 0.75rem;
+  overflow: hidden;
+  box-shadow: var(--shadow-popover);
+  z-index: 900;
+}
+
+.split[data-map-size="mini"] .map-search {
+  padding: 0.375rem;
+}
+
+.split[data-map-size="mini"] .map-status {
+  display: none;
 }
 
 .map-search {
@@ -213,11 +259,11 @@
     grid-template-columns: 1fr;
   }
 
-  .map-pane {
+  .split:not([data-map-size="mini"]) .map-pane {
     position: relative;
     height: 45dvh;
-    border-inline-end: none;
-    border-bottom: 1px solid var(--border);
+    border-inline-start: none;
+    border-top: 1px solid var(--border);
   }
 }
 

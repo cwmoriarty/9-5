@@ -21,38 +21,6 @@
 
 <body>
   <div class="split">
-    <section class="map-pane" aria-label="Map">
-      <div class="map-search">
-        <div class="map-search-box">
-          <label for="placeSearchInput" class="visually-hidden">Search for a place</label>
-          <input
-            type="search"
-            id="placeSearchInput"
-            class="search-input"
-            placeholder="Search for a place…"
-            autocomplete="off"
-            spellcheck="false"
-            role="combobox"
-            aria-expanded="false"
-            aria-autocomplete="list"
-            aria-controls="placeSearchResults"
-          >
-          <ul id="placeSearchResults" class="search-results" role="listbox" aria-label="Matching places" hidden></ul>
-        </div>
-        <button type="button" id="locateBtn" class="locate-btn" aria-label="Center map on my location">
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M20 10c0 4.993-5.539 10.193-7.399 11.799a1 1 0 0 1-1.202 0C9.539 20.193 4 14.993 4 10a8 8 0 0 1 16 0"/>
-            <circle cx="12" cy="10" r="3"/>
-          </svg>
-        </button>
-      </div>
-      <div id="map"></div>
-      <div id="mapStatus" class="map-status">
-        <span id="mapStatusText">Click any place on the map, or search above</span>
-      </div>
-      <p id="mapNotice" class="map-notice" hidden></p>
-    </section>
-
     <main class="centered">
       <header class="site-header">
         <h1>
@@ -155,6 +123,46 @@
         <div>👨‍💻 <a href="https://cwmoriarty.com">cwmoriarty.com</a></div>
       </footer>
     </main>
+
+    <section class="map-pane" aria-label="Map">
+      <div class="map-search">
+        <div class="map-search-box">
+          <label for="placeSearchInput" class="visually-hidden">Search for a place</label>
+          <input
+            type="search"
+            id="placeSearchInput"
+            class="search-input"
+            placeholder="Search for a place…"
+            autocomplete="off"
+            spellcheck="false"
+            role="combobox"
+            aria-expanded="false"
+            aria-autocomplete="list"
+            aria-controls="placeSearchResults"
+          >
+          <ul id="placeSearchResults" class="search-results" role="listbox" aria-label="Matching places" hidden></ul>
+        </div>
+        <button type="button" id="locateBtn" class="locate-btn" aria-label="Center map on my location">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M20 10c0 4.993-5.539 10.193-7.399 11.799a1 1 0 0 1-1.202 0C9.539 20.193 4 14.993 4 10a8 8 0 0 1 16 0"/>
+            <circle cx="12" cy="10" r="3"/>
+          </svg>
+        </button>
+        <button type="button" id="mapSizeBtn" class="locate-btn map-size-btn" aria-pressed="false" aria-label="Shrink map to corner" title="Shrink map">
+          <svg class="icon-shrink" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M4 14h6v6"/><path d="M20 10h-6V4"/><path d="m14 10 7-7"/><path d="m3 21 7-7"/>
+          </svg>
+          <svg class="icon-grow" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M15 3h6v6"/><path d="M9 21H3v-6"/><path d="m21 3-7 7"/><path d="m3 21 7-7"/>
+          </svg>
+        </button>
+      </div>
+      <div id="map"></div>
+      <div id="mapStatus" class="map-status">
+        <span id="mapStatusText">Click any place on the map, or search above</span>
+      </div>
+      <p id="mapNotice" class="map-notice" hidden></p>
+    </section>
   </div>
 
   <div id="eventInspector" class="event-inspector" popover="auto" aria-labelledby="inspectorTitle">

@@ -93,43 +93,44 @@ function nameMatches(a, b) {
 
 async function lookupOsmPlace({ name, lat, lng }) {
     if (!name || !Number.isFinite(lat) || !Number.isFinite(lng)) return null;
-    const query = `[out:json][timeout:4];nwr(around:60,${lat.toFixed(6)},${lng.toFixed(6)})["name"]["opening_hours"];out tags center 10;`;
-    for (const endpoint of ["https://overpass.kumi.systems/api/interpreter", "https://overpass-api.de/api/interpreter"]) {
-        try {
-            const data = await fetchJson(endpoint, {
+    const query = `[out:json][timeout:3];nwr(around:60,${lat.toFixed(6)},${lng.toFixed(6)})["name"]["opening_hours"];out tags center 10;`;
+    // Ask both public mirrors at once and use whichever answers first (max ~2.2s), so a slow
+    // mirror never delays the HERE / Google steps for long.
+    let data;
+    try {
+        data = await Promise.any(["https://overpass.kumi.systems/api/interpreter", "https://overpass-api.de/api/interpreter"]
+            .map((endpoint) => fetchJson(endpoint, {
                 method: "POST",
                 headers: { "Content-Type": "application/x-www-form-urlencoded" },
                 body: new URLSearchParams({ data: query }).toString(),
-                timeoutMs: 3500,
-            });
-            for (const el of data.elements || []) {
-                const elName = el.tags?.name;
-                if (!nameMatches(elName, name)) continue;
-                const days = parseOsmOpeningHours(el.tags?.opening_hours);
-                if (!days) continue;
-                const address = formatOsmAddress(el.tags);
-                const osmId = `osm-${el.type || "node"}-${el.id}`;
-                return {
-                    feedId: osmId,
-                    placeId: osmId,
-                    name: elName,
-                    address,
-                    url: googleSearchUrl(elName, address),
-                    timeZone: "",
-                    utcOffsetMinutes: null,
-                    businessStatus: "OPERATIONAL",
-                    days,
-                };
-            }
-            return null;
-        } catch {
-            // Try next Overpass mirror or fall through to Tier 2.
-        }
+                timeoutMs: 2200,
+            })));
+    } catch {
+        return null;
+    }
+    for (const el of data.elements || []) {
+        const elName = el.tags?.name;
+        if (!nameMatches(elName, name)) continue;
+        const days = parseOsmOpeningHours(el.tags?.opening_hours);
+        if (!days) continue;
+        const address = formatOsmAddress(el.tags);
+        const osmId = `osm-${el.type || "node"}-${el.id}`;
+        return {
+            feedId: osmId,
+            placeId: osmId,
+            name: elName,
+            address,
+            url: googleSearchUrl(elName, address),
+            timeZone: "",
+            utcOffsetMinutes: null,
+            businessStatus: "OPERATIONAL",
+            days,
+        };
     }
     return null;
 }
 
-async function getOsmDetailsById(osmId) {
+async function getOsmDetailsById(osmId, timeZone = "UTC") {
     const m = OSM_ID_RE.exec(osmId);
     if (!m) return null;
     const [, kind, numId] = m;
@@ -150,7 +151,7 @@ async function getOsmDetailsById(osmId) {
         name,
         address,
         url: googleSearchUrl(name, address),
-        timeZone: "UTC",
+        timeZone: HC.isValidTimeZone(timeZone) ? timeZone : "UTC",
         days,
     };
 }
@@ -293,9 +294,18 @@ async function resolvePlaceWaterfall({ name, address, lat, lng, placeId }) {
         : `wf:${name.toLowerCase()}|${address.toLowerCase()}|${Number.isFinite(lat) ? lat.toFixed(4) : ""}|${Number.isFinite(lng) ? lng.toFixed(4) : ""}`;
 
     return getOrFetch(placeWaterfallCache, inFlightPlace, cacheKey, PLACE_TTL_MS, async () => {
+        // Saved IDs can come from any provider. Check OSM first: "osm-node-1" also matches the Google pattern.
+        if (placeId && OSM_ID_RE.test(placeId)) {
+            const m = await getOsmDetailsById(placeId);
+            return m ? detailsModelToWaterfall(m) : null;
+        }
+        if (placeId && HERE_ID_RE.test(placeId)) {
+            return detailsModelToWaterfall(await getHereDetailsById(placeId));
+        }
         if (placeId && GOOGLE_ID_RE.test(placeId)) {
             return googlePlaceToWaterfallModel(await getGoogleDetails(placeId));
         }
+        if (placeId) return null;
 
         // 1. OpenStreetMap ($0)
         const osmHit = await lookupOsmPlace({ name, lat, lng });
@@ -316,6 +326,20 @@ async function resolvePlaceWaterfall({ name, address, lat, lng, placeId }) {
         if (!gId) return null;
         return googlePlaceToWaterfallModel(await getGoogleDetails(gId));
     });
+}
+
+function detailsModelToWaterfall(m) {
+    return {
+        feedId: m.id,
+        placeId: m.id,
+        name: m.name,
+        address: m.address,
+        url: m.url,
+        timeZone: m.timeZone && m.timeZone !== "UTC" ? m.timeZone : "",
+        utcOffsetMinutes: null,
+        businessStatus: "OPERATIONAL",
+        days: m.days,
+    };
 }
 
 function modelToIcs(model, now = new Date()) {
@@ -489,7 +513,7 @@ exports.hours = onRequest(
                     return;
                 }
                 if (OSM_ID_RE.test(rawId)) {
-                    const osmModel = await getOsmDetailsById(rawId);
+                    const osmModel = await getOsmDetailsById(rawId, HC.clean(req.query.tz).slice(0, 64));
                     if (!osmModel) {
                         send(res, 404, "text/plain; charset=utf-8", "Place not found");
                         return;
