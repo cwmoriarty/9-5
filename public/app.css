@@ -38,6 +38,7 @@
 .split[data-map-size="mini"] > main {
   width: min(100%, 60rem);
   justify-self: center;
+  padding-bottom: calc(var(--mini-map-h) + 2rem);
 }
 
 .split[data-map-size="mini"] .map-pane {
@@ -62,6 +63,15 @@
 
 .split[data-map-size="mini"] .map-status {
   display: none;
+}
+
+.split[data-map-size="mini"] .search-results {
+  max-height: calc(var(--mini-map-h) - 3.5rem);
+  overflow-y: auto;
+}
+
+.search-option[aria-selected="true"] {
+  background: var(--accent-soft, rgba(45, 106, 79, 0.11));
 }
 
 .map-search {
@@ -264,6 +274,13 @@
     height: 45dvh;
     border-inline-start: none;
     border-top: 1px solid var(--border);
+  }
+}
+
+@media (max-width: 640px) {
+  .split {
+    --mini-map-w: min(72vw, 15rem);
+    --mini-map-h: 11rem;
   }
 }
 

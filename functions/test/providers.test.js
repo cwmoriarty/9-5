@@ -25,13 +25,37 @@ test("parseHereOpeningHours converts structured HERE v7 hours", () => {
     assert.deepEqual(days[6], [{ start: 600, end: 1020 }]);
 });
 
-test("parseHereOpeningHours handles overnight hours and empty input", () => {
+test("parseHereOpeningHours handles overnight hours, multiple blocks, and empty input", () => {
     const days = parseHereOpeningHours([
         { structured: [{ start: "T180000", duration: "PT08H00M", recurrence: "FREQ:DAILY;BYDAY:FR,SA" }] },
     ]);
     assert.deepEqual(days[5], [{ start: 1080, end: 1560 }]);
     assert.equal(parseHereOpeningHours([]), null);
     assert.equal(parseHereOpeningHours([{ text: ["Call for hours"] }]), null);
+
+    // Prefer general block over specialized category block and deduplicate identical ranges.
+    const multi = parseHereOpeningHours([
+        {
+            categories: [{ id: "drive-through" }],
+            structured: [{ start: "T060000", duration: "PT18H00M", recurrence: "FREQ:DAILY;BYDAY:MO" }],
+        },
+        {
+            structured: [
+                { start: "T090000", duration: "PT08H00M", recurrence: "FREQ:DAILY;BYDAY:MO" },
+                { start: "T090000", duration: "PT08H00M", recurrence: "FREQ:DAILY;BYDAY:MO" },
+            ],
+        },
+    ]);
+    assert.deepEqual(multi[1], [{ start: 540, end: 1020 }]);
+});
+
+test("nameMatches rejects nearby different businesses like The Cabot vs The Cabot Lodge", () => {
+    const { _test } = require("../index");
+    assert.equal(_test.nameMatches("The Cabot", "The Cabot"), true);
+    assert.equal(_test.nameMatches("Atomic Cafe Beverly", "Atomic Cafe"), true);
+    assert.equal(_test.nameMatches("The Cabot Lodge", "The Cabot"), false);
+    assert.equal(_test.nameMatches("Cabot Street Pub", "The Cabot"), false);
+    assert.equal(_test.nameMatches("Joe's Pizza", "Joes Pizza"), true);
 });
 
 test("parseOsmOpeningHours and parseUtcOffsetString", () => {

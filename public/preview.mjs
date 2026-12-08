@@ -155,7 +155,7 @@ export function addDays(date, offset) {
 export function openStatus(days, weekday, minutes) {
     for (const b of blocksForWeekday(days, weekday)) {
         if (minutes >= b.start && minutes < b.end) {
-            const allDay = b.rangeStart === 0 && b.rangeEnd === 1440;
+            const allDay = b.rangeStart === 0 && b.rangeEnd >= 1440;
             return { open: true, closes: allDay ? null : b.rangeEnd };
         }
     }

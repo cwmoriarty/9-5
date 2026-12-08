@@ -112,11 +112,16 @@ function formatOsmAddress(tags = {}) {
  */
 function parseHereOpeningHours(openingHours) {
     if (!Array.isArray(openingHours) || openingHours.length === 0) return null;
-    const days = Array.from({ length: 7 }, () => []);
-    let matchedAny = false;
+    // Prefer the general openingHours block (without a specialized category) over e.g. drive-through.
+    const ordered = [
+        ...openingHours.filter((b) => b && !b.categories?.length),
+        ...openingHours.filter((b) => b && b.categories?.length),
+    ];
 
-    for (const block of openingHours) {
-        if (!block || !Array.isArray(block.structured)) continue;
+    for (const block of ordered) {
+        if (!Array.isArray(block.structured) || block.structured.length === 0) continue;
+        const days = Array.from({ length: 7 }, () => []);
+        let matchedAny = false;
         for (const rule of block.structured) {
             const sm = /^T(\d{2})(\d{2})(?:\d{2})?$/.exec(rule?.start || "");
             const dm = /^PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?$/.exec(rule?.duration || "");
@@ -132,16 +137,20 @@ function parseHereOpeningHours(openingHours) {
                 : [0, 1, 2, 3, 4, 5, 6];
             if (!dayIndices.length) continue;
 
+            const end = start + durMin;
             for (const d of dayIndices) {
-                days[d].push({ start, end: start + durMin });
+                if (!days[d].some((r) => r.start === start && r.end === end)) {
+                    days[d].push({ start, end });
+                }
                 matchedAny = true;
             }
         }
+        if (matchedAny) {
+            for (const r of days) r.sort((a, b) => a.start - b.start);
+            return days;
+        }
     }
-
-    if (!matchedAny) return null;
-    for (const r of days) r.sort((a, b) => a.start - b.start);
-    return days;
+    return null;
 }
 
 /** Parse "+02:00" or "-05:00" UTC offset string from HERE timeZone.utcOffset into minutes. */

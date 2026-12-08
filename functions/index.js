@@ -52,8 +52,8 @@ const inFlightPlace = new Map();
 
 const apiLimiter = new RateLimiter({ windowMs: 10 * 60 * 1000, max: 45 });
 const icsLimiter = new RateLimiter({ windowMs: 10 * 60 * 1000, max: 60 });
-const hereDailyBudget = new DailyBudget(1400); // <= ~43,400/mo -> <= $12/mo past 30k free
-const googleDailyBudget = new DailyBudget(28); // <= 868/mo -> $0/mo inside 1,000 free tier
+const hereDailyBudget = new DailyBudget(460); // x3 maxInstances <= 1,380/day (~41k/mo -> <= $10/mo past 30k free)
+const googleDailyBudget = new DailyBudget(10); // x3 maxInstances <= 30/day (<= 930/mo -> $0/mo inside 1k free tier)
 
 function googleSearchUrl(name, address) {
     const q = [name, address].filter(Boolean).join(", ");
@@ -83,12 +83,34 @@ async function fetchJson(url, { method = "GET", headers = {}, body, timeoutMs = 
 
 // ---------- Tier 1: OpenStreetMap ($0) ----------
 
-function nameMatches(a, b) {
-    const norm = (s) => String(s || "").toLowerCase().replace(/[^a-z0-9]+/g, "");
-    const na = norm(a);
-    const nb = norm(b);
-    if (!na || !nb) return false;
-    return na.includes(nb) || nb.includes(na);
+function nameTokens(s) {
+    return String(s || "")
+        .toLowerCase()
+        .replace(/['’]/g, "")
+        .replace(/[^a-z0-9]+/g, " ")
+        .trim()
+        .split(/\s+/)
+        .filter((t) => t && t !== "the");
+}
+
+function nameMatches(candidate, query) {
+    const ct = nameTokens(candidate);
+    const qt = nameTokens(query);
+    if (!ct.length || !qt.length) return false;
+    const cs = ct.join("");
+    const qs = qt.join("");
+    if (cs === qs) return true;
+    const cSet = new Set(ct);
+    const qSet = new Set(qt);
+    let overlap = 0;
+    for (const t of qSet) {
+        if (cSet.has(t)) overlap += 1;
+    }
+    if (overlap === 0) return false;
+    // Dice similarity >= 0.75 prevents "The Cabot" from matching "The Cabot Lodge" (2/3 = 0.67)
+    // while still allowing minor suffixes like "Atomic Cafe" vs "Atomic Cafe Beverly" (4/5 = 0.80).
+    const dice = (2 * overlap) / (cSet.size + qSet.size);
+    return dice >= 0.75;
 }
 
 async function lookupOsmPlace({ name, lat, lng }) {
@@ -135,12 +157,18 @@ async function getOsmDetailsById(osmId, timeZone = "UTC") {
     if (!m) return null;
     const [, kind, numId] = m;
     const query = `[out:json][timeout:5];${kind}(${numId});out tags center;`;
-    const data = await fetchJson("https://overpass.kumi.systems/api/interpreter", {
-        method: "POST",
-        headers: { "Content-Type": "application/x-www-form-urlencoded" },
-        body: new URLSearchParams({ data: query }).toString(),
-        timeoutMs: 5000,
-    });
+    let data;
+    try {
+        data = await Promise.any(["https://overpass.kumi.systems/api/interpreter", "https://overpass-api.de/api/interpreter"]
+            .map((endpoint) => fetchJson(endpoint, {
+                method: "POST",
+                headers: { "Content-Type": "application/x-www-form-urlencoded" },
+                body: new URLSearchParams({ data: query }).toString(),
+                timeoutMs: 4500,
+            })));
+    } catch {
+        return null;
+    }
     const el = data.elements?.[0];
     if (!el) return null;
     const name = el.tags?.name || "Place";
@@ -183,14 +211,18 @@ async function lookupHerePlace({ name, address, lat, lng }) {
     if (!apiKey || !hereDailyBudget.consume()) return null;
     const q = [name, address].filter(Boolean).join(", ");
     if (!q) return null;
-    const params = new URLSearchParams({ q, limit: "3", show: "tz", apiKey });
-    if (Number.isFinite(lat) && Number.isFinite(lng)) {
+    const hasCoords = Number.isFinite(lat) && Number.isFinite(lng);
+    const params = new URLSearchParams({ q, limit: "5", show: "tz", apiKey });
+    if (hasCoords) {
         params.set("at", `${lat.toFixed(6)},${lng.toFixed(6)}`);
     } else {
         params.set("at", "39.8283,-98.5795");
     }
     const data = await fetchJson(`https://discover.search.hereapi.com/v1/discover?${params}`, { timeoutMs: 5000 });
+    const checkName = Boolean(name && !address && name.includes(",")) ? name.split(",")[0].trim() : name;
     for (const item of data.items || []) {
+        if (hasCoords && Number.isFinite(item.distance) && item.distance > 250) continue;
+        if (checkName && !nameMatches(item.title, checkName)) continue;
         const model = hereItemToModel(item);
         if (model) return model;
     }
@@ -365,12 +397,14 @@ function detailsToIcs(place, now = new Date()) {
 // ---------- HTTP routing, CORS, and rate limiting ----------
 
 function clientIp(req) {
+    const cf = req.headers["cf-connecting-ip"];
+    if (typeof cf === "string" && cf) return cf.trim();
     const fastly = req.headers["fastly-client-ip"];
     if (typeof fastly === "string" && fastly) return fastly.trim();
     const xff = req.headers["x-forwarded-for"];
     if (typeof xff === "string" && xff) {
         const parts = xff.split(",").map((s) => s.trim()).filter(Boolean);
-        if (parts.length) return parts[0];
+        if (parts.length) return parts[parts.length - 1];
     }
     return req.ip || "unknown";
 }
@@ -445,6 +479,7 @@ exports.hours = onRequest(
                     send(res, 404, "application/json", { error: "MapKit not configured" });
                     return;
                 }
+                res.setHeader("Vary", "Origin");
                 send(res, 200, "application/json", { token }, "public, max-age=1500, s-maxage=1500");
                 return;
             }
@@ -506,7 +541,13 @@ exports.hours = onRequest(
 
             const m = /^\/([^/]+)\.ics$/.exec(path);
             if (m) {
-                const rawId = decodeURIComponent(m[1]);
+                let rawId;
+                try {
+                    rawId = decodeURIComponent(m[1]);
+                } catch {
+                    send(res, 400, "text/plain; charset=utf-8", "Bad Request");
+                    return;
+                }
                 if (!icsLimiter.allow(ip)) {
                     res.setHeader("Retry-After", "60");
                     send(res, 429, "text/plain; charset=utf-8", "Too Many Requests");
@@ -547,4 +588,4 @@ exports.hours = onRequest(
     },
 );
 
-exports._test = { detailsToIcs, ALLOWED_RESOLVE_ORIGINS: ALLOWED_ORIGINS };
+exports._test = { detailsToIcs, nameMatches, ALLOWED_RESOLVE_ORIGINS: ALLOWED_ORIGINS };

@@ -41,6 +41,35 @@ function applyApiCors(request, headers, isPublicIcs) {
     return false;
 }
 
+function canonicalizeQuery(path, searchParams, isIcs) {
+    const out = new URLSearchParams();
+    if (isIcs) {
+        const tz = (searchParams.get("tz") || "").trim().slice(0, 64);
+        if (tz) out.set("tz", tz);
+    } else if (path === "/hours/place") {
+        const placeId = (searchParams.get("placeId") || "").trim().slice(0, 300);
+        if (placeId) {
+            out.set("placeId", placeId);
+        } else {
+            const name = (searchParams.get("name") || "").trim().toLowerCase().slice(0, 140);
+            const address = (searchParams.get("address") || "").trim().toLowerCase().slice(0, 200);
+            const lat = Number(searchParams.get("lat"));
+            const lng = Number(searchParams.get("lng"));
+            if (name) out.set("name", name);
+            if (address) out.set("address", address);
+            if (Number.isFinite(lat) && Number.isFinite(lng) && Math.abs(lat) <= 90 && Math.abs(lng) <= 180) {
+                out.set("lat", lat.toFixed(4));
+                out.set("lng", lng.toFixed(4));
+            }
+        }
+    } else if (path === "/hours/resolve") {
+        const q = (searchParams.get("q") || "").trim().toLowerCase().slice(0, 200);
+        if (q) out.set("q", q);
+    }
+    const qs = out.toString();
+    return qs ? `?${qs}` : "";
+}
+
 export default {
     async fetch(request, env, ctx) {
         const url = new URL(request.url);
@@ -66,7 +95,9 @@ export default {
             return new Response(null, { status: 204, headers: h });
         }
 
-        if ((isIcs || isPlaceOrResolve) && request.method === "GET" && env.HOURS_KV) {
+        const clientIp = request.headers.get("CF-Connecting-IP") || "";
+
+        if ((isIcs || isPlaceOrResolve) && (request.method === "GET" || request.method === "HEAD") && env.HOURS_KV) {
             const checkHeaders = baseHeaders(
                 isIcs ? "text/calendar; charset=utf-8" : "application/json; charset=utf-8",
                 isIcs ? "public, max-age=3600, s-maxage=604800" : "public, max-age=86400, s-maxage=2592000",
@@ -75,15 +106,17 @@ export default {
                 return new Response(JSON.stringify({ error: "Origin not allowed" }), { status: 403, headers: checkHeaders });
             }
 
-            const kvKey = "v1:" + path + url.search;
+            const canonicalSearch = canonicalizeQuery(path, url.searchParams, isIcs);
+            const kvKey = "v2:" + path + canonicalSearch;
             const cacheKey = new Request("https://cache.9-5.internal/" + kvKey, { method: "GET" });
             const edgeCache = caches.default;
+            const isHead = request.method === "HEAD";
 
             const cachedRes = await edgeCache.match(cacheKey);
             if (cachedRes) {
                 const h = new Headers(checkHeaders);
                 h.set("X-Hours-Cache", "EDGE");
-                return new Response(cachedRes.body, { status: 200, headers: h });
+                return new Response(isHead ? null : cachedRes.body, { status: 200, headers: h });
             }
 
             const kvVal = await env.HOURS_KV.get(kvKey);
@@ -95,16 +128,19 @@ export default {
                 ctx.waitUntil(edgeCache.put(cacheKey, storeRes));
                 const h = new Headers(checkHeaders);
                 h.set("X-Hours-Cache", "KV");
-                return new Response(kvVal, { status: 200, headers: h });
+                return new Response(isHead ? null : kvVal, { status: 200, headers: h });
             }
 
-            const upstreamRes = await fetch(ORIGIN + path + url.search, {
+            const upstreamHeaders = {
+                Accept: request.headers.get("Accept") || "*/*",
+                Origin: request.headers.get("Origin") || "https://9-5.app",
+                "User-Agent": request.headers.get("User-Agent") || "9-5-Edge/1.0",
+            };
+            if (clientIp) upstreamHeaders["CF-Connecting-IP"] = clientIp;
+
+            const upstreamRes = await fetch(ORIGIN + path + canonicalSearch, {
                 method: "GET",
-                headers: {
-                    Accept: request.headers.get("Accept") || "*/*",
-                    Origin: request.headers.get("Origin") || "https://9-5.app",
-                    "User-Agent": request.headers.get("User-Agent") || "9-5-Edge/1.0",
-                },
+                headers: upstreamHeaders,
             });
             if (upstreamRes.status === 200) {
                 const bodyText = await upstreamRes.text();
@@ -117,12 +153,12 @@ export default {
                 ctx.waitUntil(edgeCache.put(cacheKey, storeRes));
                 const h = new Headers(checkHeaders);
                 h.set("X-Hours-Cache", "MISS");
-                return new Response(bodyText, { status: 200, headers: h });
+                return new Response(isHead ? null : bodyText, { status: 200, headers: h });
             }
             const errHeaders = new Headers(upstreamRes.headers);
             applyApiCors(request, errHeaders, isIcs);
             errHeaders.set("Strict-Transport-Security", "max-age=31536000; includeSubDomains; preload");
-            return new Response(upstreamRes.body, { status: upstreamRes.status, headers: errHeaders });
+            return new Response(isHead ? null : upstreamRes.body, { status: upstreamRes.status, headers: errHeaders });
         }
 
         const fwdHeaders = new Headers();
@@ -135,6 +171,7 @@ export default {
             const v = request.headers.get(h);
             if (v) fwdHeaders.set(h, v);
         }
+        if (clientIp) fwdHeaders.set("CF-Connecting-IP", clientIp);
         const res = await fetch(ORIGIN + path + url.search, { method: request.method, headers: fwdHeaders, redirect: "manual" });
         const outHeaders = new Headers(res.headers);
         outHeaders.set("Strict-Transport-Security", "max-age=31536000; includeSubDomains; preload");

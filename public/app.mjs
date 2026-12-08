@@ -44,6 +44,12 @@ const SAMPLE_PLACE = {
 const state = { place: SAMPLE_PLACE, dayOffset: 0, showSample: false };
 const $ = (id) => document.getElementById(id);
 
+function validCenter(c) {
+    return c && Number.isFinite(c.lat) && Number.isFinite(c.lng) && Math.abs(c.lat) <= 90 && Math.abs(c.lng) <= 180
+        ? { lat: c.lat, lng: c.lng }
+        : CONFIG.center;
+}
+
 function loadPrefs() {
     try {
         return JSON.parse(localStorage.getItem(STORAGE_KEY)) || {};
@@ -187,7 +193,7 @@ function renderCalendar() {
                 btn.style.left = "0";
                 btn.style.right = "0";
             }
-            const timeText = o.rangeStart === 0 && o.rangeEnd === 1440
+            const timeText = o.rangeStart === 0 && o.rangeEnd >= 1440
                 ? "24h"
                 : `${shortTime(o.rangeStart)}–${shortTime(o.rangeEnd)}`;
             btn.append(el("span", "event-sunblock-text", "Open"), el("span", "event-time", timeText));
@@ -712,8 +718,11 @@ async function selectCandidate(item, { pan = true } = {}) {
     focusPin(item.lat, item.lng, pan);
 
     if (parsed) {
+        const osmPlaceId = item.osmKey && /^(node|way|relation)\/\d+$/.test(item.osmKey)
+            ? `osm-${item.osmKey.replace("/", "-")}`
+            : "";
         setPlace({
-            placeId: "",
+            placeId: osmPlaceId,
             osmKey: item.osmKey,
             name: item.name,
             address: item.address,
@@ -721,6 +730,7 @@ async function selectCandidate(item, { pan = true } = {}) {
             utcOffsetMinutes: null,
             days: parsed.days,
         });
+        if (osmPlaceId) savePrefs({ placeId: osmPlaceId });
         setMapStatus(item.name);
         return;
     }
@@ -794,30 +804,33 @@ function elementToOsmItem(raw) {
 }
 
 async function fetchOverpass(query, outerSignal, timeoutMs = 4500) {
-    let lastErr;
-    for (const endpoint of OVERPASS_ENDPOINTS) {
+    if (outerSignal?.aborted) throw outerSignal.reason || new DOMException("Aborted", "AbortError");
+    const controllers = [];
+    const onOuterAbort = () => controllers.forEach((c) => c.abort());
+    outerSignal?.addEventListener("abort", onOuterAbort, { once: true });
+    try {
+        return await Promise.any(OVERPASS_ENDPOINTS.map(async (endpoint) => {
+            const ctrl = new AbortController();
+            controllers.push(ctrl);
+            const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+            try {
+                const res = await fetch(endpoint, {
+                    method: "POST",
+                    body: new URLSearchParams({ data: query }),
+                    signal: ctrl.signal,
+                });
+                if (!res.ok) throw new Error(`Overpass HTTP ${res.status}`);
+                return await res.json();
+            } finally {
+                clearTimeout(timer);
+            }
+        }));
+    } catch (err) {
         if (outerSignal?.aborted) throw outerSignal.reason || new DOMException("Aborted", "AbortError");
-        const ctrl = new AbortController();
-        const onOuterAbort = () => ctrl.abort();
-        outerSignal?.addEventListener("abort", onOuterAbort, { once: true });
-        const timer = setTimeout(() => ctrl.abort(), timeoutMs);
-        try {
-            const res = await fetch(endpoint, {
-                method: "POST",
-                body: new URLSearchParams({ data: query }),
-                signal: ctrl.signal,
-            });
-            if (res.ok) return await res.json();
-            lastErr = new Error(`Overpass HTTP ${res.status}`);
-        } catch (err) {
-            if (outerSignal?.aborted) throw err;
-            lastErr = err;
-        } finally {
-            clearTimeout(timer);
-            outerSignal?.removeEventListener("abort", onOuterAbort);
-        }
+        throw err;
+    } finally {
+        outerSignal?.removeEventListener("abort", onOuterAbort);
     }
-    throw lastErr;
 }
 
 function dedupeCandidates(list) {
@@ -983,16 +996,42 @@ const searchResults = $("placeSearchResults");
 let searchAbort = null;
 let searchTimer = null;
 
+let activeSearchIndex = -1;
+
+function setActiveSearchOption(index) {
+    const opts = [...searchResults.querySelectorAll('[role="option"]')];
+    if (!opts.length) {
+        activeSearchIndex = -1;
+        searchInput.removeAttribute("aria-activedescendant");
+        return;
+    }
+    activeSearchIndex = ((index % opts.length) + opts.length) % opts.length;
+    opts.forEach((opt, i) => {
+        const selected = i === activeSearchIndex;
+        opt.setAttribute("aria-selected", String(selected));
+        if (selected) {
+            searchInput.setAttribute("aria-activedescendant", opt.id);
+            opt.scrollIntoView({ block: "nearest" });
+        }
+    });
+}
+
 function closeSearch() {
     searchResults.hidden = true;
+    activeSearchIndex = -1;
     searchInput.setAttribute("aria-expanded", "false");
+    searchInput.removeAttribute("aria-activedescendant");
 }
 
 function renderSearchOptions(items) {
     searchResults.replaceChildren();
-    for (const item of items) {
+    activeSearchIndex = -1;
+    searchInput.removeAttribute("aria-activedescendant");
+    items.forEach((item, idx) => {
         const li = el("li", "search-option");
+        li.id = `search-opt-${idx}`;
         li.setAttribute("role", "option");
+        li.setAttribute("aria-selected", "false");
         li.append(
             el("span", "search-option-name", item.name),
             item.address ? el("span", "search-option-sub", item.address) : null,
@@ -1004,7 +1043,7 @@ function renderSearchOptions(items) {
             selectCandidate(item, { pan: true });
         });
         searchResults.append(li);
-    }
+    });
 
     if (searchResults.children.length === 0) {
         searchResults.append(el("li", "search-empty", "No matching places"));
@@ -1129,12 +1168,26 @@ searchInput.addEventListener("input", () => {
     searchTimer = setTimeout(() => runSearch(q), 280);
 });
 searchInput.addEventListener("keydown", (e) => {
-    if (e.key === "Escape") closeSearch();
+    if (e.key === "Escape") {
+        closeSearch();
+        return;
+    }
+    if (e.key === "ArrowDown" && !searchResults.hidden) {
+        e.preventDefault();
+        setActiveSearchOption(activeSearchIndex + 1);
+        return;
+    }
+    if (e.key === "ArrowUp" && !searchResults.hidden) {
+        e.preventDefault();
+        setActiveSearchOption(activeSearchIndex <= 0 ? -1 : activeSearchIndex - 1);
+        return;
+    }
     if (e.key === "Enter") {
-        const first = searchResults.querySelector('[role="option"]');
-        if (first) {
+        const opts = [...searchResults.querySelectorAll('[role="option"]')];
+        const target = opts[activeSearchIndex >= 0 ? activeSearchIndex : 0];
+        if (target) {
             e.preventDefault();
-            first.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+            target.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
         }
     }
 });
@@ -1194,7 +1247,7 @@ async function initOsmMap() {
     }
 
     const prefs = loadPrefs();
-    const startCenter = prefs.center || CONFIG.center;
+    const startCenter = validCenter(prefs.center);
     map = L.map("map", { zoomControl: true }).setView([startCenter.lat, startCenter.lng], prefs.zoom || 16);
     L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
         maxZoom: 19,
@@ -1234,7 +1287,7 @@ async function initGoogleMap() {
         if (fellBack) return;
         GMarkerClass = AdvancedMarkerElement;
         const prefs = loadPrefs();
-        const startCenter = prefs.center || CONFIG.center;
+        const startCenter = validCenter(prefs.center);
         gmap = new Map($("map"), {
             center: startCenter,
             zoom: prefs.zoom || 16,
@@ -1304,7 +1357,7 @@ async function initAppleMap(initialToken) {
     });
 
     const prefs = loadPrefs();
-    const startCenter = prefs.center || CONFIG.center;
+    const startCenter = validCenter(prefs.center);
     const isDark = matchMedia("(prefers-color-scheme: dark)").matches;
     const region = new mapkit.CoordinateRegion(
         new mapkit.Coordinate(startCenter.lat, startCenter.lng),
@@ -1352,7 +1405,11 @@ async function initMap() {
     const modeParam = params.get("map");
 
     if (modeParam !== "google" && modeParam !== "osm") {
-        const mkToken = await fetchMapKitToken();
+        // Fetch the short-lived MapKit token and load Apple's script in parallel to save ~300-500ms.
+        const [mkToken] = await Promise.all([
+            fetchMapKitToken(),
+            loadAppleMapKitScript().catch(() => null),
+        ]);
         if (mkToken) {
             try {
                 await initAppleMap(mkToken);
@@ -1378,12 +1435,17 @@ async function initMap() {
 }
 
 $("placeTrigger").addEventListener("click", () => {
+    searchInput.scrollIntoView({ block: "nearest", behavior: "smooth" });
     searchInput.focus();
     searchInput.select();
 });
 
 $("locateBtn").addEventListener("click", () => {
-    if (!("geolocation" in navigator)) return;
+    if (!("geolocation" in navigator)) {
+        setMapStatus("Location isn't available in this browser.");
+        return;
+    }
+    setMapStatus("Locating…");
     navigator.geolocation.getCurrentPosition(
         (pos) => {
             const lat = pos.coords.latitude;
@@ -1399,8 +1461,12 @@ $("locateBtn").addEventListener("click", () => {
             } else if (map) {
                 map.setView([lat, lng], 16);
             }
+            setMapStatus("Click any place on the map, or search above");
         },
-        (err) => console.warn("Geolocation failed:", err.message),
+        (err) => {
+            console.warn("Geolocation failed:", err.message);
+            setMapStatus("Location access was blocked.");
+        },
         { enableHighAccuracy: false, timeout: 10000, maximumAge: 300000 },
     );
 });
