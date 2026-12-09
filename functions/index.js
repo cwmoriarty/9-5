@@ -130,7 +130,14 @@ async function lookupOsmPlace({ name, lat, lng }) {
     } catch {
         return null;
     }
-    for (const el of data.elements || []) {
+    const distSq = (el) => {
+        const eLat = el.lat ?? el.center?.lat;
+        const eLng = el.lon ?? el.center?.lon;
+        if (!Number.isFinite(eLat) || !Number.isFinite(eLng)) return Infinity;
+        return (eLat - lat) ** 2 + (eLng - lng) ** 2;
+    };
+    const elements = [...(data.elements || [])].sort((a, b) => distSq(a) - distSq(b));
+    for (const el of elements) {
         const elName = el.tags?.name;
         if (!nameMatches(elName, name)) continue;
         const days = parseOsmOpeningHours(el.tags?.opening_hours);
@@ -439,7 +446,7 @@ exports.hours = onRequest(
         res.setHeader("X-Frame-Options", "DENY");
         res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
 
-        if (req.url && req.url.length > 768) {
+        if (req.url && req.url.length > 2048) {
             send(res, 414, "text/plain; charset=utf-8", "URI Too Long");
             return;
         }

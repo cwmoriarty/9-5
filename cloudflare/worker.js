@@ -70,6 +70,25 @@ function canonicalizeQuery(path, searchParams, isIcs) {
     return qs ? `?${qs}` : "";
 }
 
+async function sha256Hex(str) {
+    const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(str));
+    return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function kvTtlForResponse(isIcs, path, bodyText) {
+    if (isIcs) return 7 * 86400;
+    if (path === "/hours/place") {
+        try {
+            const parsed = JSON.parse(bodyText);
+            const hasHours = Array.isArray(parsed?.days) && parsed.days.some((d) => Array.isArray(d));
+            if (!hasHours) return 86400; // 1 day for places without listed hours
+        } catch {
+            return 86400;
+        }
+    }
+    return 30 * 86400;
+}
+
 export default {
     async fetch(request, env, ctx) {
         const url = new URL(request.url);
@@ -97,6 +116,49 @@ export default {
 
         const clientIp = request.headers.get("CF-Connecting-IP") || "";
 
+        // Edge-cache short-lived MapKit JWTs per allowed Origin (25 min) to avoid hitting Cloud Functions on every page load.
+        if (path === "/hours/mapkit-token" && (request.method === "GET" || request.method === "HEAD")) {
+            const h = baseHeaders("application/json; charset=utf-8", "public, max-age=1500, s-maxage=1500");
+            if (!applyApiCors(request, h, false)) {
+                return new Response(JSON.stringify({ error: "Origin not allowed" }), { status: 403, headers: h });
+            }
+            h.set("Vary", "Origin");
+            const reqOrigin = request.headers.get("Origin");
+            const tokenOrigin = reqOrigin && ALLOWED_ORIGINS.has(reqOrigin) ? reqOrigin : "https://9-5.app";
+            const edgeCache = caches.default;
+            const cacheKey = new Request("https://cache.9-5.internal/v3/mapkit-token/" + encodeURIComponent(tokenOrigin), { method: "GET" });
+            const isHead = request.method === "HEAD";
+
+            const cached = await edgeCache.match(cacheKey);
+            if (cached) {
+                h.set("X-Hours-Cache", "EDGE");
+                return new Response(isHead ? null : cached.body, { status: 200, headers: h });
+            }
+
+            const upstreamHeaders = {
+                Accept: "application/json",
+                Origin: tokenOrigin,
+                "User-Agent": request.headers.get("User-Agent") || "9-5-Edge/1.0",
+            };
+            if (clientIp) upstreamHeaders["CF-Connecting-IP"] = clientIp;
+            const upstreamRes = await fetch(ORIGIN + path, { method: "GET", headers: upstreamHeaders });
+            if (upstreamRes.status === 200) {
+                const bodyText = await upstreamRes.text();
+                const storeRes = new Response(bodyText, {
+                    status: 200,
+                    headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "public, max-age=1500" },
+                });
+                ctx.waitUntil(edgeCache.put(cacheKey, storeRes));
+                h.set("X-Hours-Cache", "MISS");
+                return new Response(isHead ? null : bodyText, { status: 200, headers: h });
+            }
+            const errHeaders = new Headers(upstreamRes.headers);
+            applyApiCors(request, errHeaders, false);
+            errHeaders.set("Vary", "Origin");
+            errHeaders.set("Strict-Transport-Security", "max-age=31536000; includeSubDomains; preload");
+            return new Response(isHead ? null : upstreamRes.body, { status: upstreamRes.status, headers: errHeaders });
+        }
+
         if ((isIcs || isPlaceOrResolve) && (request.method === "GET" || request.method === "HEAD") && env.HOURS_KV) {
             const checkHeaders = baseHeaders(
                 isIcs ? "text/calendar; charset=utf-8" : "application/json; charset=utf-8",
@@ -107,7 +169,8 @@ export default {
             }
 
             const canonicalSearch = canonicalizeQuery(path, url.searchParams, isIcs);
-            const kvKey = "v2:" + path + canonicalSearch;
+            // Hash canonical path+query so KV keys stay fixed-length (67 bytes) and never hit KV's 512-byte key cap.
+            const kvKey = "v3:" + await sha256Hex(path + canonicalSearch);
             const cacheKey = new Request("https://cache.9-5.internal/" + kvKey, { method: "GET" });
             const edgeCache = caches.default;
             const isHead = request.method === "HEAD";
@@ -144,7 +207,7 @@ export default {
             });
             if (upstreamRes.status === 200) {
                 const bodyText = await upstreamRes.text();
-                const ttl = isIcs ? 7 * 86400 : 30 * 86400;
+                const ttl = kvTtlForResponse(isIcs, path, bodyText);
                 ctx.waitUntil(env.HOURS_KV.put(kvKey, bodyText, { expirationTtl: ttl }));
                 const storeRes = new Response(bodyText, {
                     status: 200,

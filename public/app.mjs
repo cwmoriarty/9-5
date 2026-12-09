@@ -75,6 +75,8 @@ function loadGoogleCache() {
 function saveGoogleCache(key, value) {
     try {
         const cache = loadGoogleCache();
+        const keys = Object.keys(cache);
+        if (keys.length >= 50) delete cache[keys[0]];
         cache[key] = value;
         sessionStorage.setItem(GOOGLE_CACHE_KEY, JSON.stringify(cache));
     } catch { /* quota/private mode */ }
@@ -252,7 +254,8 @@ function renderStatus(now) {
 function openInspector(date, block) {
     const { place } = state;
     $("inspectorTitle").textContent = `${place.name} open`;
-    const dateText = new Date(Date.UTC(date.y, date.m, date.d))
+    const displayDate = block.carry ? addDays(date, -1) : date;
+    const dateText = new Date(Date.UTC(displayDate.y, displayDate.m, displayDate.d))
         .toLocaleDateString(undefined, { weekday: "long", month: "short", day: "numeric", timeZone: "UTC" });
     $("inspectorTime").textContent = `${dateText} · ${rangeLabel(block.rangeStart, block.rangeEnd)} · repeats weekly`;
     $("inspectorDesc").textContent = HC.formatWeek(place.days).join("\n");
@@ -284,7 +287,9 @@ function feedUrls() {
 function buildIcsText() {
     const { place } = state;
     const browserZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
-    const timeZone = guessTimeZone(place.utcOffsetMinutes, browserZone, -new Date().getTimezoneOffset());
+    const timeZone = HC.isValidTimeZone(place.timeZone)
+        ? place.timeZone
+        : guessTimeZone(place.utcOffsetMinutes, browserZone, -new Date().getTimezoneOffset());
     return HC.buildIcs({
         name: place.name,
         address: place.address,
@@ -648,6 +653,7 @@ async function fetchBackendPlace({ name = "", address = "", lat, lng, placeId = 
         url: d.url || googleSearchUrl(d.name || name, d.address || address),
         lat,
         lng,
+        timeZone: HC.isValidTimeZone(d.timeZone) ? d.timeZone : "",
         utcOffsetMinutes: Number.isFinite(d.utcOffsetMinutes) ? d.utcOffsetMinutes : null,
         days: d.days.map((r) => (r == null ? undefined : r)),
     };
@@ -1391,7 +1397,10 @@ async function initAppleMap(initialToken) {
         setTimeout(() => {
             if (amap.selectedAnnotation === ann) amap.selectedAnnotation = null;
         }, 0);
-        selectCandidate({ name, address: ann.subtitle || "", lat, lng }, { pan: false });
+        // Apple MapFeatureAnnotation.subtitle is usually a category ("Bakery"), not a street address.
+        const rawSub = (ann.subtitle || "").trim();
+        const address = /\d/.test(rawSub) || rawSub.includes(",") ? rawSub : "";
+        selectCandidate({ name, address, lat, lng }, { pan: false });
     });
 
     amap.addEventListener("region-change-end", () => {
@@ -1428,9 +1437,9 @@ async function initMap() {
         }
     }
 
-    const requested = params.get("place") || loadPrefs().placeId;
-    if (requested && PLACE_ID_RE.test(requested)) {
-        selectCandidate({ placeId: requested, name: "place" }, { pan: Boolean(params.get("place")) });
+    // If the initial place finished loading before the map was ready, place its pin now.
+    if (Number.isFinite(state.place?.lat) && Number.isFinite(state.place?.lng)) {
+        focusPin(state.place.lat, state.place.lng, Boolean(params.get("place")));
     }
 }
 
@@ -1499,5 +1508,13 @@ if (CONFIG.env) {
 }
 state.showSample = loadPrefs().showSampleUserCal ?? false;
 $("optSample").checked = state.showSample;
-setPlace(SAMPLE_PLACE);
+const bootParams = new URLSearchParams(location.search);
+const initialPlaceId = bootParams.get("place") || loadPrefs().placeId;
+if (initialPlaceId && PLACE_ID_RE.test(initialPlaceId)) {
+    // Load the saved or requested place immediately in parallel with the map instead of flashing the sample place.
+    selectCandidate({ placeId: initialPlaceId, name: "place" }, { pan: Boolean(bootParams.get("place")) })
+        .then(() => { if (state.place === SAMPLE_PLACE) setPlace(SAMPLE_PLACE); });
+} else {
+    setPlace(SAMPLE_PLACE);
+}
 initMap();

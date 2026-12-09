@@ -86,6 +86,8 @@
 
     function ensureButton() {
         if (!isPlacePage()) return;
+        const main = document.querySelector('[role="main"]');
+        if (main?.querySelector(`[${MARK}="button"]`)) return;
         const nearby = findNearby();
         if (!nearby || nearby.getAttribute(MARK) === "hidden") return;
         const btn = nearby.cloneNode(true);
@@ -334,14 +336,13 @@
     // ---------- Boot ----------
 
     injectPageStyle();
-    let scheduled = false;
+    let timer = null;
     const observer = new MutationObserver(() => {
-        if (scheduled) return;
-        scheduled = true;
-        requestAnimationFrame(() => {
-            scheduled = false;
+        if (timer) return;
+        timer = setTimeout(() => {
+            timer = null;
             ensureButton();
-        });
+        }, 250);
     });
     observer.observe(document.documentElement, { childList: true, subtree: true });
     ensureButton();
