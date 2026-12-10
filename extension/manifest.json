@@ -11,7 +11,7 @@
     },
     "content_scripts": [
         {
-            "matches": ["https://www.google.com/maps/*"],
+            "matches": ["https://www.google.com/maps/*", "https://maps.google.com/*"],
             "js": ["src/config.js", "src/hourscal.js", "src/content.js"],
             "run_at": "document_idle"
         }

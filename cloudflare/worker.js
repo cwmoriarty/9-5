@@ -9,6 +9,7 @@ const ALLOWED_ORIGINS = new Set([
     "https://cwmoriarty.com",
     "https://cwmoriarty.github.io",
     "https://www.google.com",
+    "https://maps.google.com",
     "http://127.0.0.1:8791",
     "http://localhost:8791",
 ]);
