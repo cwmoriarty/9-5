@@ -402,12 +402,30 @@ document.addEventListener("keydown", (e) => {
     else if (e.key === "t" || e.key === "T") { state.dayOffset = 0; renderCalendar(); }
 });
 
+function syncUrl(place) {
+    if (!place || place === SAMPLE_PLACE || !place.name) return;
+    try {
+        const url = new URL(location.href);
+        const next = new URLSearchParams();
+        next.set("name", place.name);
+        if (place.placeId && PLACE_ID_RE.test(place.placeId)) {
+            next.set("place", place.placeId);
+        }
+        // Preserve any explicit map override (?map=osm / ?map=google).
+        const mapParam = url.searchParams.get("map");
+        if (mapParam) next.set("map", mapParam);
+        url.search = next.toString();
+        history.replaceState(null, "", url.pathname + url.search + url.hash);
+    } catch { /* ignore history restrictions */ }
+}
+
 function setPlace(place) {
     state.place = place;
     state.dayOffset = 0;
     document.title = `${place.name} — 9–5${CONFIG.env ? ` (${CONFIG.env})` : ""}`;
     $("calSyncStatus").dataset.state = "synced";
     $("calSyncText").textContent = "";
+    syncUrl(place);
     syncLinks();
     renderCalendar();
 
@@ -1510,9 +1528,13 @@ state.showSample = loadPrefs().showSampleUserCal ?? false;
 $("optSample").checked = state.showSample;
 const bootParams = new URLSearchParams(location.search);
 const initialPlaceId = bootParams.get("place") || loadPrefs().placeId;
+const initialPlaceName = (bootParams.get("name") || "").trim().slice(0, 140);
 if (initialPlaceId && PLACE_ID_RE.test(initialPlaceId)) {
     // Load the saved or requested place immediately in parallel with the map instead of flashing the sample place.
-    selectCandidate({ placeId: initialPlaceId, name: "place" }, { pan: Boolean(bootParams.get("place")) })
+    selectCandidate({ placeId: initialPlaceId, name: initialPlaceName || "place" }, { pan: Boolean(bootParams.get("place")) })
+        .then(() => { if (state.place === SAMPLE_PLACE) setPlace(SAMPLE_PLACE); });
+} else if (initialPlaceName.length >= 2) {
+    selectCandidate({ name: initialPlaceName }, { pan: true })
         .then(() => { if (state.place === SAMPLE_PLACE) setPlace(SAMPLE_PLACE); });
 } else {
     setPlace(SAMPLE_PLACE);

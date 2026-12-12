@@ -168,6 +168,8 @@
 /* 7-day calendar layout */
 .cal-scroll {
   overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: thin;
 }
 
 .cal-scroll-inner {
@@ -270,10 +272,21 @@
   }
 
   .split:not([data-map-size="mini"]) .map-pane {
+    order: -1;
     position: relative;
-    height: 45dvh;
+    height: clamp(15rem, 36dvh, 22rem);
     border-inline-start: none;
-    border-top: 1px solid var(--border);
+    border-bottom: 1px solid var(--border);
+  }
+
+  .split .centered {
+    padding-block: 1.25rem 2.5rem;
+    padding-inline: 1rem;
+  }
+
+  .split .libleft {
+    margin-top: 1.5rem;
+    text-align: center;
   }
 }
 
@@ -281,6 +294,43 @@
   .split {
     --mini-map-w: min(72vw, 15rem);
     --mini-map-h: 11rem;
+  }
+
+  .split .centered {
+    padding-block: 1rem 2rem;
+    padding-inline: 0.75rem;
+  }
+
+  .site-header {
+    margin-bottom: 1rem;
+  }
+
+  .site-header h1 {
+    font-size: 1.5rem;
+  }
+
+  .week-hours {
+    gap: 0.0625rem 1rem;
+    font-size: 0.75rem;
+  }
+
+  .cal-toolbar {
+    padding: 0.4375rem 0.5rem;
+  }
+
+  .subscribe-buttons {
+    margin-top: 1.25rem;
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .btn-apple,
+  .btn-google {
+    width: 100%;
+  }
+
+  .secondary-links {
+    gap: 0.375rem 0.625rem;
   }
 }
 
