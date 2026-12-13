@@ -12,8 +12,9 @@ const { defineSecret } = require("firebase-functions/params");
 const HC = require("./hourscal");
 const { TtlCache, getOrFetch, RateLimiter, DailyBudget } = require("./cache");
 const {
-    parseOsmOpeningHours,
+    parseOsmOpeningHoursFull,
     formatOsmAddress,
+    stripHereAddressPrefix,
     parseHereOpeningHours,
     parseUtcOffsetString,
     signMapKitToken,
@@ -141,8 +142,8 @@ async function lookupOsmPlace({ name, lat, lng }) {
     for (const el of elements) {
         const elName = el.tags?.name;
         if (!nameMatches(elName, name)) continue;
-        const days = parseOsmOpeningHours(el.tags?.opening_hours);
-        if (!days) continue;
+        const parsed = parseOsmOpeningHoursFull(el.tags?.opening_hours);
+        if (!parsed) continue;
         const address = formatOsmAddress(el.tags);
         const osmId = `osm-${el.type || "node"}-${el.id}`;
         return {
@@ -154,7 +155,8 @@ async function lookupOsmPlace({ name, lat, lng }) {
             timeZone: "",
             utcOffsetMinutes: null,
             businessStatus: "OPERATIONAL",
-            days,
+            days: parsed.days,
+            publicHoliday: parsed.publicHoliday,
         };
     }
     return null;
@@ -181,7 +183,8 @@ async function getOsmDetailsById(osmId, timeZone = "UTC") {
     if (!el) return null;
     const name = el.tags?.name || "Place";
     const address = formatOsmAddress(el.tags);
-    const days = parseOsmOpeningHours(el.tags?.opening_hours) || new Array(7).fill(undefined);
+    const parsed = parseOsmOpeningHoursFull(el.tags?.opening_hours);
+    const days = parsed?.days || new Array(7).fill(undefined);
     return {
         id: osmId,
         name,
@@ -189,6 +192,7 @@ async function getOsmDetailsById(osmId, timeZone = "UTC") {
         url: googleSearchUrl(name, address),
         timeZone: HC.isValidTimeZone(timeZone) ? timeZone : "UTC",
         days,
+        publicHoliday: parsed?.publicHoliday,
     };
 }
 
@@ -198,7 +202,7 @@ function hereItemToModel(item) {
     const days = parseHereOpeningHours(item.openingHours);
     if (!days) return null;
     const name = item.title || "Place";
-    const address = item.address?.label ? item.address.label.replace(new RegExp(`^${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")},\\s*`, "i"), "") : "";
+    const address = stripHereAddressPrefix(name, item.address?.label);
     const tzName = HC.isValidTimeZone(item.timeZone?.name) ? item.timeZone.name : "";
     const utcOffsetMinutes = parseUtcOffsetString(item.timeZone?.utcOffset);
     return {
@@ -247,7 +251,7 @@ async function getHereDetailsById(hereId) {
     const params = new URLSearchParams({ id: hereId, show: "tz", apiKey });
     const item = await fetchJson(`https://lookup.search.hereapi.com/v1/lookup?${params}`, { timeoutMs: 5000 });
     const name = item.title || "Place";
-    const address = item.address?.label || "";
+    const address = stripHereAddressPrefix(name, item.address?.label);
     const timeZone = HC.isValidTimeZone(item.timeZone?.name)
         ? item.timeZone.name
         : HC.offsetToTimeZone(parseUtcOffsetString(item.timeZone?.utcOffset));
@@ -379,27 +383,45 @@ function detailsModelToWaterfall(m) {
         utcOffsetMinutes: null,
         businessStatus: "OPERATIONAL",
         days: m.days,
+        ...(m.publicHoliday !== undefined ? { publicHoliday: m.publicHoliday } : {}),
     };
 }
 
-function modelToIcs(model, now = new Date()) {
+function sitePlaceUrl(name, placeId) {
+    const qs = new URLSearchParams();
+    if (name) qs.set("name", name);
+    if (placeId) qs.set("place", placeId);
+    const q = qs.toString();
+    return q ? `https://9-5.app/?${q}` : "https://9-5.app/";
+}
+
+function normalizeHolidaysParam(val) {
+    const v = String(val || "").trim().toLowerCase();
+    return v === "major" || v === "us" || v === "none" ? v : "";
+}
+
+function modelToIcs(model, { now = new Date(), holidays = "" } = {}) {
     const timeZone = HC.isValidTimeZone(model.timeZone)
         ? model.timeZone
         : HC.offsetToTimeZone(model.utcOffsetMinutes);
+    const id = model.id || model.placeId || "";
     return HC.buildIcs({
         name: model.name,
         address: model.address,
         url: model.url,
+        siteUrl: sitePlaceUrl(model.name, id),
         days: model.days,
         timeZone,
-        key: model.id || model.placeId,
+        key: id,
         now,
         refresh: "PT12H",
+        holidays: normalizeHolidaysParam(holidays),
+        publicHoliday: model.publicHoliday,
     });
 }
 
-function detailsToIcs(place, now = new Date()) {
-    return modelToIcs(googlePlaceToWaterfallModel(place), now);
+function detailsToIcs(place, now = new Date(), holidays = "") {
+    return modelToIcs(googlePlaceToWaterfallModel(place), { now, holidays });
 }
 
 // ---------- HTTP routing, CORS, and rate limiting ----------
@@ -561,22 +583,23 @@ exports.hours = onRequest(
                     send(res, 429, "text/plain; charset=utf-8", "Too Many Requests");
                     return;
                 }
+                const holidays = normalizeHolidaysParam(req.query.holidays);
                 if (OSM_ID_RE.test(rawId)) {
                     const osmModel = await getOsmDetailsById(rawId, HC.clean(req.query.tz).slice(0, 64));
                     if (!osmModel) {
                         send(res, 404, "text/plain; charset=utf-8", "Place not found");
                         return;
                     }
-                    send(res, 200, "text/calendar; charset=utf-8", modelToIcs(osmModel), "public, max-age=3600, s-maxage=604800");
+                    send(res, 200, "text/calendar; charset=utf-8", modelToIcs(osmModel, { holidays }), "public, max-age=3600, s-maxage=604800");
                     return;
                 }
                 if (HERE_ID_RE.test(rawId)) {
                     const hereModel = await getHereDetailsById(rawId);
-                    send(res, 200, "text/calendar; charset=utf-8", modelToIcs(hereModel), "public, max-age=3600, s-maxage=604800");
+                    send(res, 200, "text/calendar; charset=utf-8", modelToIcs(hereModel, { holidays }), "public, max-age=3600, s-maxage=604800");
                     return;
                 }
                 if (GOOGLE_ID_RE.test(rawId)) {
-                    const ics = detailsToIcs(await getGoogleDetails(rawId));
+                    const ics = detailsToIcs(await getGoogleDetails(rawId), new Date(), holidays);
                     send(res, 200, "text/calendar; charset=utf-8", ics, "public, max-age=3600, s-maxage=604800");
                     return;
                 }

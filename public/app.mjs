@@ -41,7 +41,7 @@ const SAMPLE_PLACE = {
         "Wednesday, 9:30 AM to 6 PM; Thursday, 9:30 AM to 6 PM; Friday, 9:30 AM to 6 PM; Saturday, 10 AM to 5 PM").days,
 };
 
-const state = { place: SAMPLE_PLACE, dayOffset: 0, showSample: false };
+const state = { place: SAMPLE_PLACE, dayOffset: 0, showSample: false, holidays: "" };
 const $ = (id) => document.getElementById(id);
 
 function validCenter(c) {
@@ -101,12 +101,38 @@ function el(tag, className, text) {
     return node;
 }
 
+function activeHolidayRule(place = state.place) {
+    const hasOsmPh = Array.isArray(place.publicHoliday);
+    if (state.holidays === "major" || state.holidays === "us") {
+        return { mode: state.holidays, ranges: [], source: "user" };
+    }
+    if (hasOsmPh) {
+        return { mode: "us", ranges: place.publicHoliday, source: "osm" };
+    }
+    return { mode: "", ranges: [], source: "none" };
+}
+
+function holidayPolicySummary(place = state.place) {
+    const rule = activeHolidayRule(place);
+    if (rule.mode && rule.ranges.length > 0) {
+        return `Holiday hours (${HC.formatDay(rule.ranges)}) on US federal holidays`;
+    }
+    if (rule.mode === "major") return "Skips 6 major US holidays";
+    if (rule.mode === "us") {
+        return rule.source === "osm"
+            ? "Skips US federal holidays (from OpenStreetMap)"
+            : "Skips 11 US federal holidays";
+    }
+    return "Regular weekly hours — check holiday hours before going";
+}
+
 function renderCalendar() {
     const { place } = state;
     const now = placeNow(place.utcOffsetMinutes);
     const weekStart = state.dayOffset - now.weekday; // Sunday–Saturday like macOS Calendar week view
     const dates = Array.from({ length: VISIBLE_DAYS }, (_, i) => addDays(now.date, weekStart + i));
     const todayKey = addDays(now.date, 0).key;
+    const holRule = activeHolidayRule(place);
     const win = timeWindow(place.days);
 
     $("prevDaysBtn").disabled = state.dayOffset <= 0;
@@ -124,7 +150,13 @@ function renderCalendar() {
     const allDay = $("calAllDayRow");
     header.replaceChildren(el("div", "cal-gutter-col"));
     allDay.replaceChildren(el("div", "allday-gutter", "all-day"));
-    for (const d of dates) {
+    const dayHolidays = dates.map((d) => {
+        const applied = holRule.mode ? HC.holidayOnDateKey(d.key, holRule.mode) : null;
+        const notice = !applied ? HC.holidayOnDateKey(d.key, "major") : null;
+        return { applied, notice };
+    });
+
+    dates.forEach((d, i) => {
         const isToday = d.key === todayKey;
         const h = el("div", `cal-day-header${isToday ? " day-header-today" : ""}`);
         h.append(el("span", "day-name", WEEKDAY_SHORT[d.weekday]),
@@ -132,10 +164,26 @@ function renderCalendar() {
         header.append(h);
 
         const ranges = place.days[d.weekday];
-        const cell = el("div", "allday-cell", allDayLabel(ranges));
-        if (Array.isArray(ranges) && ranges.length === 0) cell.dataset.closed = "";
+        const { applied, notice } = dayHolidays[i];
+        const cell = el("div", "allday-cell");
+        if (applied && holRule.ranges.length > 0) {
+            cell.textContent = `${applied.name.split(" ")[0]} · ${allDayLabel(holRule.ranges)}`;
+            cell.title = `${applied.name}: ${HC.formatDay(holRule.ranges)}`;
+            cell.dataset.holiday = "modified";
+        } else if (applied && Array.isArray(ranges) && ranges.length > 0) {
+            cell.textContent = `Closed · ${applied.name.replace(/ Day$/, "")}`;
+            cell.title = `Marked closed for ${applied.name}`;
+            cell.dataset.holiday = "closed";
+        } else {
+            cell.textContent = allDayLabel(ranges);
+            if (Array.isArray(ranges) && ranges.length === 0) cell.dataset.closed = "";
+            if (notice && Array.isArray(ranges) && ranges.length > 0) {
+                cell.dataset.holiday = "notice";
+                cell.title = `${notice.name} — regular hours shown; check holiday hours before going`;
+            }
+        }
         allDay.append(cell);
-    }
+    });
 
     // Time gutter
     const labels = gutterLabels(win);
@@ -169,8 +217,29 @@ function renderCalendar() {
             }
         }
 
+        const { applied, notice } = dayHolidays[idx];
+        const normalRanges = place.days[d.weekday];
+        const normallyOpen = Array.isArray(normalRanges) && normalRanges.length > 0;
+        let blocks = blocksForWeekday(place.days, d.weekday);
+        let blockKind = "open";
+        let holidayClosedBanner = false;
+
+        if (applied && holRule.ranges.length > 0) {
+            blocks = holRule.ranges.map((r) => ({
+                start: r.start,
+                end: Math.min(r.end, 1440),
+                rangeStart: r.start,
+                rangeEnd: r.end,
+                carry: false,
+            }));
+            blockKind = "holiday";
+        } else if (applied && normallyOpen) {
+            blocks = blocks.filter((b) => b.carry); // keep previous night's carry-over only
+            holidayClosedBanner = true;
+        }
+
         const samples = state.showSample ? SAMPLE_TEMPLATES[(state.dayOffset + idx) % 3] : [];
-        const { open, personal } = layoutDay({ blocks: blocksForWeekday(place.days, d.weekday), samples, win });
+        const { open, personal } = layoutDay({ blocks, samples, win });
 
         for (const p of personal) {
             const ev = el("div", `cal-event cal-event-${p.type}`);
@@ -182,10 +251,27 @@ function renderCalendar() {
             layer.append(ev);
         }
 
+        if (holidayClosedBanner) {
+            const btn = el("button", "cal-event cal-event-sunblock");
+            btn.type = "button";
+            btn.dataset.kind = "holiday-closed";
+            btn.style.top = "0%";
+            btn.style.height = "18%";
+            btn.style.left = "0";
+            btn.style.right = "0";
+            btn.title = `${place.name} — Closed (${applied.name})`;
+            btn.append(
+                el("span", "event-sunblock-text", place.name),
+                el("span", "event-time", `Closed · ${applied.name.replace(/ Day$/, "")}`),
+            );
+            btn.addEventListener("click", () => openInspector(d, { holidayClosed: applied }));
+            layer.append(btn);
+        }
+
         for (const o of open) {
             const btn = el("button", "cal-event cal-event-sunblock");
             btn.type = "button";
-            btn.dataset.kind = "open";
+            btn.dataset.kind = blockKind;
             btn.style.top = `${o.topPct.toFixed(1)}%`;
             btn.style.height = `${o.heightPct.toFixed(1)}%`;
             if (o.collides) {
@@ -198,8 +284,15 @@ function renderCalendar() {
             const timeText = o.rangeStart === 0 && o.rangeEnd >= 1440
                 ? "24h"
                 : `${shortTime(o.rangeStart)}–${shortTime(o.rangeEnd)}`;
-            btn.append(el("span", "event-sunblock-text", "Open"), el("span", "event-time", timeText));
-            btn.addEventListener("click", () => openInspector(d, o));
+            const summaryTitle = blockKind === "holiday"
+                ? `${place.name} — Holiday Hours (${applied.name})`
+                : `${place.name} (Open)`;
+            btn.title = `${summaryTitle} · ${rangeLabel(o.rangeStart, o.rangeEnd)} — Shown as Free`;
+            btn.append(
+                el("span", "event-sunblock-text", place.name),
+                el("span", "event-time", blockKind === "holiday" ? `${timeText} · Holiday` : timeText),
+            );
+            btn.addEventListener("click", () => openInspector(d, { ...o, holidayModified: blockKind === "holiday" ? applied : null, holidayNotice: notice }));
             layer.append(btn);
         }
     });
@@ -253,13 +346,32 @@ function renderStatus(now) {
 
 function openInspector(date, block) {
     const { place } = state;
-    $("inspectorTitle").textContent = `${place.name} open`;
     const displayDate = block.carry ? addDays(date, -1) : date;
     const dateText = new Date(Date.UTC(displayDate.y, displayDate.m, displayDate.d))
         .toLocaleDateString(undefined, { weekday: "long", month: "short", day: "numeric", timeZone: "UTC" });
-    $("inspectorTime").textContent = `${dateText} · ${rangeLabel(block.rangeStart, block.rangeEnd)} · repeats weekly`;
+
+    if (block.holidayClosed) {
+        $("inspectorTitle").textContent = `${place.name} — Closed (${block.holidayClosed.name})`;
+        $("inspectorTime").textContent = `${dateText} · All day · Holiday closure`;
+    } else if (block.holidayModified) {
+        $("inspectorTitle").textContent = `${place.name} — Holiday Hours (${block.holidayModified.name})`;
+        $("inspectorTime").textContent = `${dateText} · ${rangeLabel(block.rangeStart, block.rangeEnd)}`;
+    } else {
+        $("inspectorTitle").textContent = `${place.name} (Open)`;
+        const note = block.holidayNotice ? ` · ${block.holidayNotice.name} (check hours)` : "";
+        $("inspectorTime").textContent = `${dateText} · ${rangeLabel(block.rangeStart, block.rangeEnd)} · repeats weekly${note}`;
+    }
+
+    const locRow = $("inspectorLocRow");
+    if (place.address) {
+        $("inspectorLoc").textContent = place.address;
+        locRow.hidden = false;
+    } else {
+        $("inspectorLoc").textContent = "";
+        locRow.hidden = true;
+    }
     $("inspectorDesc").textContent = HC.formatWeek(place.days).join("\n");
-    $("inspectorLoc").textContent = place.address || "";
+    $("inspectorHoliday").textContent = holidayPolicySummary(place);
     const inspector = $("eventInspector");
     if (typeof inspector.showPopover === "function") inspector.showPopover();
     else inspector.classList.add("is-open");
@@ -276,11 +388,16 @@ $("inspectorClose").addEventListener("click", () => {
 function feedUrls() {
     const base = HC.sanitizeHttpsUrl(CONFIG.backendUrl).replace(/\/+$/, "");
     if (!base || !PLACE_ID_RE.test(state.place.placeId || "")) return null;
-    let https = `${base}/hours/${encodeURIComponent(state.place.placeId)}.ics`;
+    const qs = new URLSearchParams();
     // OSM records carry no time zone, so tell the feed which zone to use.
     if (state.place.placeId.startsWith("osm-")) {
-        https += `?tz=${encodeURIComponent(Intl.DateTimeFormat().resolvedOptions().timeZone)}`;
+        qs.set("tz", Intl.DateTimeFormat().resolvedOptions().timeZone);
     }
+    if (state.holidays === "major" || state.holidays === "us") {
+        qs.set("holidays", state.holidays);
+    }
+    const query = qs.toString();
+    const https = `${base}/hours/${encodeURIComponent(state.place.placeId)}.ics${query ? `?${query}` : ""}`;
     return { https, webcal: https.replace(/^https:/, "webcal:") };
 }
 
@@ -294,9 +411,12 @@ function buildIcsText() {
         name: place.name,
         address: place.address,
         url: place.url,
+        siteUrl: location.href,
         days: place.days,
         timeZone,
         key: place.placeId || place.osmKey || `${place.name}|${place.address}`,
+        holidays: state.holidays,
+        publicHoliday: place.publicHoliday,
     });
 }
 
@@ -333,6 +453,7 @@ function syncLinks() {
     const mapsLink = $("mapsLink");
     mapsLink.href = HC.sanitizeHttpsUrl(place.url) || googleSearchUrl(place.name, place.address);
     mapsLink.textContent = "Open in Google Maps";
+    $("feedHint").textContent = `Events include the place name, address in Location, and Free availability. ${holidayPolicySummary(place)}.`;
     $("actionNote").textContent = "";
 }
 
@@ -391,6 +512,13 @@ $("todayBtn").addEventListener("click", () => { state.dayOffset = 0; renderCalen
 $("optSample").addEventListener("change", (e) => {
     state.showSample = e.target.checked;
     savePrefs({ showSampleUserCal: state.showSample });
+    renderCalendar();
+});
+$("optHolidays").addEventListener("change", (e) => {
+    const v = e.target.value;
+    state.holidays = v === "major" || v === "us" ? v : "";
+    savePrefs({ holidays: state.holidays });
+    syncLinks();
     renderCalendar();
 });
 document.addEventListener("keydown", (e) => {
@@ -674,6 +802,7 @@ async function fetchBackendPlace({ name = "", address = "", lat, lng, placeId = 
         timeZone: HC.isValidTimeZone(d.timeZone) ? d.timeZone : "",
         utcOffsetMinutes: Number.isFinite(d.utcOffsetMinutes) ? d.utcOffsetMinutes : null,
         days: d.days.map((r) => (r == null ? undefined : r)),
+        ...(Array.isArray(d.publicHoliday) ? { publicHoliday: d.publicHoliday } : {}),
     };
 }
 
@@ -753,6 +882,7 @@ async function selectCandidate(item, { pan = true } = {}) {
             url: googleSearchUrl(item.name, item.address),
             utcOffsetMinutes: null,
             days: parsed.days,
+            ...(Array.isArray(parsed.publicHoliday) ? { publicHoliday: parsed.publicHoliday } : {}),
         });
         if (osmPlaceId) savePrefs({ placeId: osmPlaceId });
         setMapStatus(item.name);
@@ -1526,6 +1656,9 @@ if (CONFIG.env) {
 }
 state.showSample = loadPrefs().showSampleUserCal ?? false;
 $("optSample").checked = state.showSample;
+const savedHolidays = loadPrefs().holidays;
+state.holidays = savedHolidays === "major" || savedHolidays === "us" ? savedHolidays : "";
+$("optHolidays").value = state.holidays;
 const bootParams = new URLSearchParams(location.search);
 const initialPlaceId = bootParams.get("place") || loadPrefs().placeId;
 const initialPlaceName = (bootParams.get("name") || "").trim().slice(0, 140);

@@ -46,28 +46,79 @@ test("groups identical ranges into one weekly event", () => {
     ]);
 });
 
-test("builds an .ics with weekly RRULEs starting on a matching day", () => {
+test("builds an .ics with weekly RRULEs, place name in SUMMARY, address in LOCATION", () => {
     const ics = HC.buildIcs({
         name: "Beverly Bootstraps Thrift Shop",
         address: "198 Rantoul St, Beverly, MA 01915",
         url: "https://www.google.com/maps/place/Beverly+Bootstraps",
+        siteUrl: "https://9-5.app/?name=Beverly+Bootstraps&place=ChIJ123",
         days: HC.parseWeek(BEVERLY).days,
         timeZone: "America/New_York",
         key: "0x89e3:0x1",
         now: NOW,
     });
+    const unfolded = ics.replace(/\r\n /g, "");
     assert.match(ics, /^BEGIN:VCALENDAR\r\n/);
+    assert.match(unfolded, /X-WR-CALNAME:Beverly Bootstraps Thrift Shop — Hours\r\n/);
+    assert.match(unfolded, /SUMMARY:Beverly Bootstraps Thrift Shop \(Open\)\r\n/);
     assert.match(ics, /DTSTART;TZID=America\/New_York:20261130T093000\r\n/);
     assert.match(ics, /DTEND;TZID=America\/New_York:20261130T180000\r\n/);
     assert.match(ics, /RRULE:FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR\r\n/);
     assert.match(ics, /DTSTART;TZID=America\/New_York:20261205T100000\r\n/);
     assert.match(ics, /RRULE:FREQ=WEEKLY;BYDAY=SA\r\n/);
-    assert.match(ics, /LOCATION:198 Rantoul St\\, Beverly\\, MA 01915/);
+    assert.match(unfolded, /LOCATION:198 Rantoul St\\, Beverly\\, MA 01915\r\n/);
+    assert.match(unfolded, /Holiday and long-weekend hours may differ/i);
+    assert.match(unfolded, /https:\/\/9-5\.app\/\?name=Beverly\+Bootstraps&place=ChIJ123/);
     assert.equal((ics.match(/BEGIN:VEVENT/g) || []).length, 2);
     assert.match(ics, /TRANSP:TRANSPARENT/);
     for (const line of ics.split("\r\n")) {
         assert.ok(Buffer.byteLength(line) <= 75, `line too long: ${line}`);
     }
+});
+
+test("US holiday calculator and ICS holiday EXDATE + Closed/Modified events", () => {
+    const h2026 = HC.usHolidaysForYear(2026, "us");
+    assert.equal(h2026.length, 11);
+    assert.equal(HC.usHolidaysForYear(2026, "major").length, 6);
+    assert.equal(HC.holidayOnDateKey("2026-12-25", "major")?.name, "Christmas Day");
+    assert.equal(HC.holidayOnDateKey("2026-11-26", "major")?.name, "Thanksgiving Day");
+    assert.equal(HC.holidayOnDateKey("2026-05-25", "major")?.name, "Memorial Day");
+    assert.equal(HC.holidayOnDateKey("2026-01-19", "major"), null);
+    assert.equal(HC.holidayOnDateKey("2026-01-19", "us")?.name, "Martin Luther King Jr. Day");
+
+    const icsMajor = HC.buildIcs({
+        name: "Beverly Bootstraps Thrift Shop",
+        address: "198 Rantoul St, Beverly, MA 01915",
+        days: HC.parseWeek(BEVERLY).days,
+        timeZone: "America/New_York",
+        key: "0x89e3:0x1",
+        now: NOW,
+        holidays: "major",
+    });
+    const unfolded = icsMajor.replace(/\r\n /g, "");
+    // Christmas Day 2026 is Friday -> excluded from Mon-Fri shift & given a Closed all-day Free notice.
+    assert.match(unfolded, /EXDATE;TZID=America\/New_York:20261225T093000\r\n/);
+    assert.match(unfolded, /EXDATE;TZID=America\/New_York:20270101T093000\r\n/);
+    assert.match(unfolded, /DTSTART;VALUE=DATE:20261225\r\nDTEND;VALUE=DATE:20261226\r\nSUMMARY:Beverly Bootstraps Thrift Shop — Closed \(Christmas Day\)\r\n/);
+    // Independence Day 2027 is Sunday (already closed) -> no redundant Closed event.
+    assert.doesNotMatch(unfolded, /DTSTART;VALUE=DATE:20270704/);
+    for (const line of icsMajor.split("\r\n")) {
+        assert.ok(Buffer.byteLength(line) <= 75, `line too long: ${line}`);
+    }
+
+    // OSM PH modified holiday hours emit EXDATE + timed Holiday Hours event.
+    const icsMod = HC.buildIcs({
+        name: "Corner Bakery",
+        address: "10 Main St",
+        days: HC.parseWeek(BEVERLY).days,
+        timeZone: "America/New_York",
+        key: "osm-node-1",
+        now: NOW,
+        publicHoliday: [{ start: 600, end: 840 }],
+    });
+    const unfoldedMod = icsMod.replace(/\r\n /g, "");
+    assert.match(unfoldedMod, /EXDATE;TZID=America\/New_York:20261225T093000\r\n/);
+    assert.match(unfoldedMod, /DTSTART;TZID=America\/New_York:20261225T100000\r\nDTEND;TZID=America\/New_York:20261225T140000\r\nSUMMARY:Corner Bakery — Holiday Hours \(Christmas Day\)\r\n/);
 });
 
 test("overnight ranges end on the next day", () => {

@@ -4,6 +4,8 @@ const assert = require("node:assert/strict");
 const crypto = require("node:crypto");
 const {
     parseOsmOpeningHours,
+    parseOsmOpeningHoursFull,
+    stripHereAddressPrefix,
     parseHereOpeningHours,
     parseUtcOffsetString,
     signMapKitToken,
@@ -58,10 +60,21 @@ test("nameMatches rejects nearby different businesses like The Cabot vs The Cabo
     assert.equal(_test.nameMatches("Joe's Pizza", "Joes Pizza"), true);
 });
 
-test("parseOsmOpeningHours and parseUtcOffsetString", () => {
+test("parseOsmOpeningHours, PH rules, stripHereAddressPrefix, and parseUtcOffsetString", () => {
     const osm = parseOsmOpeningHours("Mo-Fr 09:00-17:00; Su off");
     assert.deepEqual(osm[1], [{ start: 540, end: 1020 }]);
     assert.deepEqual(osm[0], []);
+
+    const phClosed = parseOsmOpeningHoursFull("Mo-Sa 09:00-17:00; Su,PH off");
+    assert.deepEqual(phClosed.publicHoliday, []);
+    assert.deepEqual(phClosed.days[0], []);
+
+    const phHours = parseOsmOpeningHoursFull("Mo-Fr 08:00-18:00; PH 10:00-14:00");
+    assert.deepEqual(phHours.publicHoliday, [{ start: 600, end: 840 }]);
+
+    assert.equal(stripHereAddressPrefix("Atomic Cafe", "Atomic Cafe, 265 Cabot St, Beverly, MA"), "265 Cabot St, Beverly, MA");
+    assert.equal(stripHereAddressPrefix("Atomic Cafe", "265 Cabot St, Beverly, MA"), "265 Cabot St, Beverly, MA");
+
     assert.equal(parseUtcOffsetString("-05:00"), -300);
     assert.equal(parseUtcOffsetString("+05:30"), 330);
     assert.equal(parseUtcOffsetString(""), null);

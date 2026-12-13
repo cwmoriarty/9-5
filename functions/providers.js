@@ -60,19 +60,31 @@ function parseOsmTimeRanges(str) {
     return ranges.length ? ranges : null;
 }
 
-function parseOsmOpeningHours(raw) {
+function parseOsmOpeningHoursFull(raw) {
     if (!raw || typeof raw !== "string" || /"/.test(raw)) return null;
     const cleaned = raw.replace(/[\u2010-\u2015\u2212]/g, "-").replace(/\s+/g, " ").trim();
     if (!cleaned || MONTH_OR_COMPLEX_RE.test(cleaned)) return null;
     if (/^24\/7$/i.test(cleaned)) {
-        return Array.from({ length: 7 }, () => [{ start: 0, end: 1440 }]);
+        return { days: Array.from({ length: 7 }, () => [{ start: 0, end: 1440 }]), publicHoliday: undefined };
     }
 
     const days = Array.from({ length: 7 }, () => undefined);
+    let publicHoliday = undefined;
     let parsedAny = false;
     for (const rawClause of cleaned.split(";")) {
         const clause = rawClause.trim();
-        if (!clause || /^ph\b/i.test(clause)) continue;
+        if (!clause) continue;
+
+        // Standalone public holiday clause: "PH off", "PH closed", "PH 10:00-14:00"
+        const phOnly = /^ph\s+(.+)$/i.exec(clause);
+        if (phOnly) {
+            const phRanges = parseOsmTimeRanges(phOnly[1]);
+            if (phRanges !== null) publicHoliday = phRanges.map((r) => ({ ...r }));
+            continue;
+        }
+        if (/^ph$/i.test(clause)) continue;
+
+        const hasPh = /\bph\b/i.test(clause);
         const withoutPh = clause.replace(/\bph\s*,\s*/gi, "").replace(/\s*,\s*ph\b/gi, "").trim();
         const dayMatch = DAY_SPEC_RE.exec(withoutPh);
         if (dayMatch) {
@@ -80,6 +92,7 @@ function parseOsmOpeningHours(raw) {
             const ranges = parseOsmTimeRanges(dayMatch[2]);
             if (!targetDays || ranges === null) return null;
             for (const d of targetDays) days[d] = ranges.map((r) => ({ ...r }));
+            if (hasPh) publicHoliday = ranges.map((r) => ({ ...r }));
             parsedAny = true;
             continue;
         }
@@ -95,7 +108,18 @@ function parseOsmOpeningHours(raw) {
     for (let d = 0; d < 7; d++) {
         if (days[d] === undefined) days[d] = [];
     }
-    return days;
+    return { days, publicHoliday };
+}
+
+function parseOsmOpeningHours(raw) {
+    return parseOsmOpeningHoursFull(raw)?.days || null;
+}
+
+function stripHereAddressPrefix(name, label) {
+    if (!label) return "";
+    if (!name) return label;
+    const re = new RegExp(`^${String(name).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")},\\s*`, "i");
+    return String(label).replace(re, "").trim();
 }
 
 function formatOsmAddress(tags = {}) {
@@ -190,7 +214,9 @@ function signMapKitToken({ teamId, keyId, privateKeyPem, origin, nowSec = Math.f
 
 module.exports = {
     parseOsmOpeningHours,
+    parseOsmOpeningHoursFull,
     formatOsmAddress,
+    stripHereAddressPrefix,
     parseHereOpeningHours,
     parseUtcOffsetString,
     signMapKitToken,

@@ -203,12 +203,62 @@
   gap: 0.125rem;
 }
 
-.cal-event-sunblock[data-kind="open"] .event-time {
+.cal-event-sunblock[data-kind="holiday"] {
+  border-inline-start-color: #ff9500;
+  background: var(--ev-amber-bg);
+  color: var(--ev-amber-text);
+  justify-content: flex-start;
+  gap: 0.125rem;
+}
+
+.cal-event-sunblock[data-kind="holiday-closed"] {
+  border-inline-start-color: var(--apple-red);
+  background: rgba(215, 0, 21, 0.08);
+  color: var(--apple-red);
+  justify-content: flex-start;
+  gap: 0.125rem;
+}
+
+@media (prefers-color-scheme: dark) {
+  .cal-event-sunblock[data-kind="holiday-closed"] {
+    background: rgba(255, 69, 58, 0.18);
+  }
+}
+
+.cal-event-sunblock[data-kind="open"] .event-time,
+.cal-event-sunblock[data-kind="holiday"] .event-time,
+.cal-event-sunblock[data-kind="holiday-closed"] .event-time {
   white-space: normal;
 }
 
-.allday-cell[data-closed] {
+.allday-cell[data-closed],
+.allday-cell[data-holiday="closed"] {
   color: var(--apple-red);
+}
+
+.allday-cell[data-holiday="notice"],
+.allday-cell[data-holiday="modified"] {
+  color: var(--ev-amber-text);
+  font-weight: 500;
+}
+
+.feed-hint {
+  margin: 0.5rem auto 0;
+  max-width: 34rem;
+  font-size: 0.75rem;
+  color: var(--text-muted);
+  line-height: 1.4;
+}
+
+.inspector-loc {
+  font-size: 0.8125rem;
+  color: var(--text);
+  margin: 0 0 0.5rem;
+}
+
+.inspector-loc strong {
+  color: var(--text-muted);
+  font-weight: 500;
 }
 
 .station-subline [data-open="true"] {

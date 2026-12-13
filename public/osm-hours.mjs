@@ -65,17 +65,25 @@ export function parseOsmHours(raw) {
     if (!cleaned || MONTH_OR_COMPLEX_RE.test(cleaned)) return null;
 
     if (/^24\/7$/i.test(cleaned)) {
-        return { days: Array.from({ length: 7 }, () => [{ start: 0, end: 1440 }]), found: 7 };
+        return { days: Array.from({ length: 7 }, () => [{ start: 0, end: 1440 }]), found: 7, publicHoliday: undefined };
     }
 
     const days = Array.from({ length: 7 }, () => undefined);
+    let publicHoliday = undefined;
     let parsedAny = false;
 
     for (const rawClause of cleaned.split(";")) {
         const clause = rawClause.trim();
         if (!clause) continue;
-        // Skip public-holiday-only clauses (e.g. "PH off") so weekly hours still parse.
-        if (/^ph\b/i.test(clause)) continue;
+        const phOnly = /^ph\s+(.+)$/i.exec(clause);
+        if (phOnly) {
+            const phRanges = parseTimeRanges(phOnly[1]);
+            if (phRanges !== null) publicHoliday = phRanges.map((r) => ({ ...r }));
+            continue;
+        }
+        if (/^ph$/i.test(clause)) continue;
+
+        const hasPh = /\bph\b/i.test(clause);
         // Strip leading "PH," or ",PH" attached to day lists (e.g. "Su,PH off" -> "Su off").
         const withoutPh = clause.replace(/\bph\s*,\s*/gi, "").replace(/\s*,\s*ph\b/gi, "").trim();
 
@@ -85,6 +93,7 @@ export function parseOsmHours(raw) {
             const ranges = parseTimeRanges(dayMatch[2]);
             if (!targetDays || ranges === null) return null;
             for (const d of targetDays) days[d] = ranges.map((r) => ({ ...r }));
+            if (hasPh) publicHoliday = ranges.map((r) => ({ ...r }));
             parsedAny = true;
             continue;
         }
@@ -108,7 +117,7 @@ export function parseOsmHours(raw) {
         if (days[d] === undefined) days[d] = [];
         else found += 1;
     }
-    return { days, found };
+    return { days, found, publicHoliday };
 }
 
 /** Format an OSM element's address tags into a single readable line. */

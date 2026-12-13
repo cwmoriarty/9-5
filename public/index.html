@@ -102,7 +102,16 @@
               <input type="checkbox" id="optSample">
               <span>Sample User Calendar</span>
             </label>
+            <label class="cal-select-wrap" for="optHolidays">
+              <span>Holidays:</span>
+              <select id="optHolidays" class="cal-select">
+                <option value="">Regular hours</option>
+                <option value="major">Skip 6 major US holidays</option>
+                <option value="us">Skip 11 US federal holidays</option>
+              </select>
+            </label>
           </div>
+          <span class="free-badge">Marked as Free · Repeats weekly</span>
         </div>
       </section>
 
@@ -118,6 +127,7 @@
         <span aria-hidden="true">·</span>
         <a id="mapsLink" href="" target="_blank" rel="noopener">Open in Google Maps</a>
       </div>
+      <p id="feedHint" class="feed-hint"></p>
       <p id="actionNote" class="station-subline" role="status"></p>
 
       <footer class="libleft">
@@ -172,10 +182,11 @@
       <button type="button" id="inspectorClose" class="inspector-close" aria-label="Close event details">×</button>
     </div>
     <p id="inspectorTime" class="inspector-time"></p>
+    <p id="inspectorLocRow" class="inspector-loc" hidden><strong>Location:</strong> <span id="inspectorLoc"></span></p>
     <p id="inspectorDesc" class="inspector-desc"></p>
     <div class="inspector-meta">
-      <span id="inspectorLoc"></span>
-      <span>Availability: Free</span>
+      <span id="inspectorHoliday"></span>
+      <span>Free (won't block schedule)</span>
     </div>
   </div>
 
