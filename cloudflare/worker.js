@@ -68,11 +68,28 @@ function canonicalizeQuery(path, searchParams, isIcs) {
             if (Number.isFinite(lat) && Number.isFinite(lng) && Math.abs(lat) <= 90 && Math.abs(lng) <= 180) {
                 out.set("lat", lat.toFixed(4));
                 out.set("lng", lng.toFixed(4));
+            } else {
+                const nearM = /^(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)$/.exec((searchParams.get("near") || "").trim());
+                if (nearM) {
+                    const nLat = Number(nearM[1]);
+                    const nLng = Number(nearM[2]);
+                    if (Number.isFinite(nLat) && Number.isFinite(nLng) && Math.abs(nLat) <= 90 && Math.abs(nLng) <= 180) {
+                        out.set("near", `${nLat.toFixed(2)},${nLng.toFixed(2)}`);
+                    }
+                }
             }
         }
     } else if (path === "/hours/resolve") {
         const q = (searchParams.get("q") || "").trim().toLowerCase().slice(0, 200);
+        const name = (searchParams.get("name") || "").trim().toLowerCase().slice(0, 140);
+        const lat = Number(searchParams.get("lat"));
+        const lng = Number(searchParams.get("lng"));
         if (q) out.set("q", q);
+        if (name) out.set("name", name);
+        if (Number.isFinite(lat) && Number.isFinite(lng) && Math.abs(lat) <= 90 && Math.abs(lng) <= 180) {
+            out.set("lat", lat.toFixed(4));
+            out.set("lng", lng.toFixed(4));
+        }
     }
     const qs = out.toString();
     return qs ? `?${qs}` : "";
@@ -176,9 +193,27 @@ export default {
                 return new Response(JSON.stringify({ error: "Origin not allowed" }), { status: 403, headers: checkHeaders });
             }
 
+            // Reject obviously invalid API queries at the edge before burning KV reads or Cloud Function invocations.
+            if (path === "/hours/place") {
+                const pid = (url.searchParams.get("placeId") || "").trim();
+                const nm = (url.searchParams.get("name") || "").trim();
+                if (!pid && nm.length < 2) {
+                    const errH = new Headers(checkHeaders);
+                    errH.set("Cache-Control", "no-store");
+                    return new Response(JSON.stringify({ error: "Missing name or placeId" }), { status: 400, headers: errH });
+                }
+            } else if (path === "/hours/resolve") {
+                const q = (url.searchParams.get("q") || "").trim();
+                if (q.length < 2) {
+                    const errH = new Headers(checkHeaders);
+                    errH.set("Cache-Control", "no-store");
+                    return new Response(JSON.stringify({ error: "Invalid q" }), { status: 400, headers: errH });
+                }
+            }
+
             const canonicalSearch = canonicalizeQuery(path, url.searchParams, isIcs);
             // Hash canonical path+query so KV keys stay fixed-length (67 bytes) and never hit KV's 512-byte key cap.
-            const kvKey = "v5:" + await sha256Hex(path + canonicalSearch);
+            const kvKey = "v6:" + await sha256Hex(path + canonicalSearch);
             const cacheKey = new Request("https://cache.9-5.internal/" + kvKey, { method: "GET" });
             const edgeCache = caches.default;
             const isHead = request.method === "HEAD";

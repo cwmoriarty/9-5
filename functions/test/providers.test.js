@@ -59,6 +59,8 @@ test("nameMatches rejects nearby different businesses like The Cabot vs The Cabo
     assert.equal(_test.nameMatches("The Cabot Lodge", "The Cabot"), false);
     assert.equal(_test.nameMatches("Cabot Street Pub", "The Cabot"), false);
     assert.equal(_test.nameMatches("Joe's Pizza", "Joes Pizza"), true);
+    assert.equal(_test.hereTitleMatchesQuery("Smith, Jones & Co", "", "Smith, Jones & Co, 123 Main St, Boston, MA"), true);
+    assert.equal(_test.hereTitleMatchesQuery("The Cabot Lodge", "", "The Cabot, 286 Cabot St, Beverly, MA"), false);
 });
 
 test("parseOsmOpeningHours, PH rules, stripHereAddressPrefix, and parseUtcOffsetString", () => {

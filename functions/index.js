@@ -237,23 +237,50 @@ function hereItemToModel(item) {
     };
 }
 
-async function lookupHerePlace({ name, address, lat, lng }) {
+function parseNearParam(raw) {
+    const m = /^(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)$/.exec(String(raw || "").trim());
+    if (!m) return { nearLat: NaN, nearLng: NaN };
+    const lat = Number(m[1]);
+    const lng = Number(m[2]);
+    if (!Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) {
+        return { nearLat: NaN, nearLng: NaN };
+    }
+    return { nearLat: lat, nearLng: lng };
+}
+
+function hereTitleMatchesQuery(title, name, rawQuery) {
+    if (name && nameMatches(title, name)) return true;
+    if (!rawQuery) return !name;
+    if (nameMatches(title, rawQuery)) return true;
+    // Handle combined "Name, Street, City" queries — including names containing commas ("Smith, Jones & Co, 123 Main St").
+    const parts = rawQuery.split(",").map((s) => s.trim()).filter(Boolean);
+    let prefix = "";
+    for (let i = 0; i < Math.min(parts.length, 3); i++) {
+        prefix = prefix ? `${prefix}, ${parts[i]}` : parts[i];
+        if (nameMatches(title, prefix)) return true;
+    }
+    return false;
+}
+
+async function lookupHerePlace({ name, address, lat, lng, nearLat = NaN, nearLng = NaN, rawQuery = "" }) {
     const apiKey = HERE_API_KEY.value() || process.env.HERE_API_KEY;
     if (!apiKey || !hereDailyBudget.consume()) return null;
-    const q = [name, address].filter(Boolean).join(", ");
+    const q = rawQuery || [name, address].filter(Boolean).join(", ");
     if (!q) return null;
-    const hasCoords = Number.isFinite(lat) && Number.isFinite(lng);
+    const hasExactCoords = Number.isFinite(lat) && Number.isFinite(lng);
+    const hasNearCoords = Number.isFinite(nearLat) && Number.isFinite(nearLng);
     const params = new URLSearchParams({ q, limit: "5", show: "tz", apiKey });
-    if (hasCoords) {
+    if (hasExactCoords) {
         params.set("at", `${lat.toFixed(6)},${lng.toFixed(6)}`);
+    } else if (hasNearCoords) {
+        params.set("at", `${nearLat.toFixed(4)},${nearLng.toFixed(4)}`);
     } else {
         params.set("at", "39.8283,-98.5795");
     }
     const data = await fetchJson(`https://discover.search.hereapi.com/v1/discover?${params}`, { timeoutMs: 5000 });
-    const checkName = Boolean(name && !address && name.includes(",")) ? name.split(",")[0].trim() : name;
     for (const item of data.items || []) {
-        if (hasCoords && Number.isFinite(item.distance) && item.distance > 250) continue;
-        if (checkName && !nameMatches(item.title, checkName)) continue;
+        if (hasExactCoords && Number.isFinite(item.distance) && item.distance > 250) continue;
+        if ((name || rawQuery) && !hereTitleMatchesQuery(item.title, name, rawQuery || (address ? "" : name))) continue;
         const model = hereItemToModel(item);
         if (model) return model;
     }
@@ -307,12 +334,12 @@ function placesFetch(url, { method = "GET", body, fieldMask }) {
     });
 }
 
-function resolveGooglePlaceId(query, lat, lng) {
-    const key = `${query.toLowerCase()}|${Number.isFinite(lat) ? lat.toFixed(3) : ""}|${Number.isFinite(lng) ? lng.toFixed(3) : ""}`;
+function resolveGooglePlaceId(query, lat, lng, radius = 600) {
+    const key = `g:${query.toLowerCase()}|${Number.isFinite(lat) ? lat.toFixed(3) : ""}|${Number.isFinite(lng) ? lng.toFixed(3) : ""}|${radius}`;
     return getOrFetch(resolveCache, inFlightResolve, key, RESOLVE_TTL_MS, async () => {
         const body = { textQuery: query, pageSize: 1 };
         if (Number.isFinite(lat) && Number.isFinite(lng)) {
-            body.locationBias = { circle: { center: { latitude: lat, longitude: lng }, radius: 600 } };
+            body.locationBias = { circle: { center: { latitude: lat, longitude: lng }, radius } };
         }
         const data = await placesFetch("https://places.googleapis.com/v1/places:searchText", {
             method: "POST",
@@ -321,6 +348,19 @@ function resolveGooglePlaceId(query, lat, lng) {
         });
         const id = data.places?.[0]?.id || null;
         return id && GOOGLE_ID_RE.test(id) ? id : null;
+    });
+}
+
+function resolvePlaceIdCached({ q, name = "", lat = NaN, lng = NaN }) {
+    const key = `r:${q.toLowerCase()}|${name.toLowerCase()}|${Number.isFinite(lat) ? lat.toFixed(4) : ""}|${Number.isFinite(lng) ? lng.toFixed(4) : ""}`;
+    return getOrFetch(resolveCache, inFlightResolve, key, RESOLVE_TTL_MS, async () => {
+        if (HERE_API_KEY.value() || process.env.HERE_API_KEY) {
+            try {
+                const hereHit = await lookupHerePlace({ name, address: "", lat, lng, rawQuery: q });
+                if (hereHit?.feedId) return hereHit.feedId;
+            } catch { /* fall through to Google IDs-only search */ }
+        }
+        return resolveGooglePlaceId(q, lat, lng, Number.isFinite(lat) ? 600 : 25000);
     });
 }
 
@@ -363,10 +403,10 @@ function googlePlaceToWaterfallModel(place) {
     };
 }
 
-async function resolvePlaceWaterfall({ name, address, lat, lng, placeId }) {
+async function resolvePlaceWaterfall({ name, address, lat, lng, nearLat = NaN, nearLng = NaN, placeId }) {
     const cacheKey = placeId
         ? `pid:${placeId}`
-        : `wf:${name.toLowerCase()}|${address.toLowerCase()}|${Number.isFinite(lat) ? lat.toFixed(4) : ""}|${Number.isFinite(lng) ? lng.toFixed(4) : ""}`;
+        : `wf:${name.toLowerCase()}|${address.toLowerCase()}|${Number.isFinite(lat) ? lat.toFixed(4) : ""}|${Number.isFinite(lng) ? lng.toFixed(4) : ""}|${Number.isFinite(nearLat) ? nearLat.toFixed(2) : ""}|${Number.isFinite(nearLng) ? nearLng.toFixed(2) : ""}`;
 
     return getOrFetch(placeWaterfallCache, inFlightPlace, cacheKey, PLACE_TTL_MS, async () => {
         // Saved IDs can come from any provider. Check OSM first: "osm-node-1" also matches the Google pattern.
@@ -382,13 +422,13 @@ async function resolvePlaceWaterfall({ name, address, lat, lng, placeId }) {
         }
         if (placeId) return null;
 
-        // 1. OpenStreetMap ($0)
+        // 1. OpenStreetMap ($0) — only when we have exact pin coordinates
         const osmHit = await lookupOsmPlace({ name, lat, lng });
         if (osmHit) return osmHit;
 
         // 2. HERE Places API ($0 up to 30k/mo, $0.88/1k after)
         try {
-            const hereHit = await lookupHerePlace({ name, address, lat, lng });
+            const hereHit = await lookupHerePlace({ name, address, lat, lng, nearLat, nearLng });
             if (hereHit) return hereHit;
         } catch (err) {
             console.warn("HERE lookup skipped:", err.message);
@@ -397,7 +437,10 @@ async function resolvePlaceWaterfall({ name, address, lat, lng, placeId }) {
         // 3. Google Places API ($0 inside 30/day free cap)
         const query = [name, address].filter(Boolean).join(", ");
         if (!query) return null;
-        const gId = await resolveGooglePlaceId(query, lat, lng);
+        const gLat = Number.isFinite(lat) ? lat : nearLat;
+        const gLng = Number.isFinite(lng) ? lng : nearLng;
+        const gRadius = Number.isFinite(lat) ? 600 : 25000;
+        const gId = await resolveGooglePlaceId(query, gLat, gLng, gRadius);
         if (!gId) return null;
         return googlePlaceToWaterfallModel(await getGoogleDetails(gId));
     });
@@ -556,11 +599,12 @@ exports.hours = onRequest(
                 const placeId = HC.clean(req.query.placeId).slice(0, 300);
                 const lat = req.query.lat !== undefined ? Number(req.query.lat) : NaN;
                 const lng = req.query.lng !== undefined ? Number(req.query.lng) : NaN;
+                const { nearLat, nearLng } = parseNearParam(req.query.near);
                 if (!placeId && name.length < 2) {
                     send(res, 400, "application/json", { error: "Missing name or placeId" });
                     return;
                 }
-                const result = await resolvePlaceWaterfall({ name, address, lat, lng, placeId });
+                const result = await resolvePlaceWaterfall({ name, address, lat, lng, nearLat, nearLng, placeId });
                 if (!result) {
                     send(res, 404, "application/json", { error: "Place not found" });
                     return;
@@ -577,21 +621,14 @@ exports.hours = onRequest(
                     return;
                 }
                 const q = HC.clean(req.query.q).slice(0, 200);
+                const name = HC.clean(req.query.name).slice(0, 140);
+                const lat = req.query.lat !== undefined ? Number(req.query.lat) : NaN;
+                const lng = req.query.lng !== undefined ? Number(req.query.lng) : NaN;
                 if (q.length < 2) {
                     send(res, 400, "application/json", { error: "Invalid q" });
                     return;
                 }
-                // Try HERE first when available so /resolve can return a HERE feed ID without hitting Google
-                if (HERE_API_KEY.value() || process.env.HERE_API_KEY) {
-                    try {
-                        const hereHit = await lookupHerePlace({ name: q, address: "", lat: NaN, lng: NaN });
-                        if (hereHit?.feedId) {
-                            send(res, 200, "application/json", { placeId: hereHit.feedId }, "public, max-age=86400, s-maxage=2592000");
-                            return;
-                        }
-                    } catch { /* fall through to Google IDs-only search */ }
-                }
-                const placeId = await resolveGooglePlaceId(q, NaN, NaN);
+                const placeId = await resolvePlaceIdCached({ q, name, lat, lng });
                 if (!placeId) {
                     send(res, 404, "application/json", { error: "Place not found" });
                     return;
@@ -650,4 +687,4 @@ exports.hours = onRequest(
     },
 );
 
-exports._test = { detailsToIcs, nameMatches, clientIp, ALLOWED_RESOLVE_ORIGINS: ALLOWED_ORIGINS };
+exports._test = { detailsToIcs, nameMatches, hereTitleMatchesQuery, clientIp, ALLOWED_RESOLVE_ORIGINS: ALLOWED_ORIGINS };

@@ -144,9 +144,12 @@ function shortHolidayName(name) {
     return SHORT_HOLIDAY_NAMES[name] || String(name || "Holiday").replace(/ Day$/, "");
 }
 
+let lastRenderedClock = "";
+
 function renderCalendar() {
     const { place } = state;
     const now = placeNow(place.utcOffsetMinutes, new Date(), place.timeZone);
+    lastRenderedClock = `${now.date.y}-${now.date.m}-${now.date.d}-${now.minutes}`;
     const weekStart = state.dayOffset - now.weekday; // Sunday–Saturday like macOS Calendar week view
     const dates = Array.from({ length: VISIBLE_DAYS }, (_, i) => addDays(now.date, weekStart + i));
     const todayKey = addDays(now.date, 0).key;
@@ -238,23 +241,53 @@ function renderCalendar() {
         const { applied, notice } = dayHolidays[idx];
         const normalRanges = place.days[d.weekday];
         const normallyOpen = Array.isArray(normalRanges) && normalRanges.length > 0;
-        let blocks = blocksForWeekday(place.days, d.weekday);
-        let blockKind = "open";
-        let holidayClosedBanner = false;
-
-        if (applied && holRule.ranges.length > 0) {
-            blocks = holRule.ranges.map((r) => ({
-                start: r.start,
-                end: Math.min(r.end, 1440),
-                rangeStart: r.start,
-                rangeEnd: r.end,
-                carry: false,
-            }));
-            blockKind = "holiday";
-        } else if (applied && normallyOpen) {
-            blocks = blocks.filter((b) => b.carry); // keep previous night's carry-over only
-            holidayClosedBanner = true;
+        const prevDate = addDays(d, -1);
+        const prevApplied = holRule.mode ? HC.holidayOnDateKey(prevDate.key, holRule.mode) : null;
+        const prevRanges = prevApplied ? holRule.ranges : (place.days[(d.weekday + 6) % 7] || []);
+        const blocks = [];
+        for (const r of prevRanges) {
+            if (r.end > 1440) {
+                const isPrevHol = Boolean(prevApplied && holRule.ranges.length > 0);
+                blocks.push({
+                    start: 0,
+                    end: Math.min(r.end - 1440, 1440),
+                    rangeStart: r.start,
+                    rangeEnd: r.end,
+                    carry: true,
+                    blockKind: isPrevHol ? "holiday" : "open",
+                    blockHoliday: isPrevHol ? prevApplied : null,
+                });
+            }
         }
+        let holidayClosedBanner = false;
+        if (applied && holRule.ranges.length > 0) {
+            for (const r of holRule.ranges) {
+                blocks.push({
+                    start: r.start,
+                    end: Math.min(r.end, 1440),
+                    rangeStart: r.start,
+                    rangeEnd: r.end,
+                    carry: false,
+                    blockKind: "holiday",
+                    blockHoliday: applied,
+                });
+            }
+        } else if (applied && normallyOpen) {
+            holidayClosedBanner = true;
+        } else {
+            for (const r of normalRanges || []) {
+                blocks.push({
+                    start: r.start,
+                    end: Math.min(r.end, 1440),
+                    rangeStart: r.start,
+                    rangeEnd: r.end,
+                    carry: false,
+                    blockKind: "open",
+                    blockHoliday: null,
+                });
+            }
+        }
+        blocks.sort((a, b) => a.start - b.start);
 
         const samples = state.showSample ? SAMPLE_TEMPLATES[(state.dayOffset + idx) % 3] : [];
         const { open, personal } = layoutDay({ blocks, samples, win });
@@ -287,9 +320,10 @@ function renderCalendar() {
         }
 
         for (const o of open) {
+            const kind = o.blockKind || "open";
             const btn = el("button", "cal-event cal-event-sunblock");
             btn.type = "button";
-            btn.dataset.kind = blockKind;
+            btn.dataset.kind = kind;
             btn.style.top = `${o.topPct.toFixed(1)}%`;
             btn.style.height = `${o.heightPct.toFixed(1)}%`;
             if (o.collides) {
@@ -302,15 +336,15 @@ function renderCalendar() {
             const timeText = o.rangeStart === 0 && o.rangeEnd >= 1440
                 ? "24h"
                 : `${shortTime(o.rangeStart)}–${shortTime(o.rangeEnd)}`;
-            const summaryTitle = blockKind === "holiday"
-                ? `${place.name} — Holiday Hours (${applied.name})`
+            const summaryTitle = kind === "holiday"
+                ? `${place.name} — Holiday Hours (${o.blockHoliday.name})`
                 : `${place.name} (Open)`;
             btn.title = `${summaryTitle} · ${rangeLabel(o.rangeStart, o.rangeEnd)} — Shown as Free`;
             btn.append(
                 el("span", "event-sunblock-text", place.name),
-                el("span", "event-time", blockKind === "holiday" ? `${timeText} · Holiday` : timeText),
+                el("span", "event-time", kind === "holiday" ? `${timeText} · Holiday` : timeText),
             );
-            btn.addEventListener("click", () => openInspector(d, { ...o, holidayModified: blockKind === "holiday" ? applied : null, holidayNotice: notice }));
+            btn.addEventListener("click", () => openInspector(d, { ...o, holidayModified: o.blockHoliday, holidayNotice: notice }));
             layer.append(btn);
         }
     });
@@ -811,7 +845,7 @@ function focusPin(lat, lng, pan = true) {
     if (pan) map.panTo([lat, lng]);
 }
 
-async function fetchBackendPlace({ name = "", address = "", lat, lng, placeId = "" }) {
+async function fetchBackendPlace({ name = "", address = "", lat, lng, nearLat, nearLng, placeId = "" }) {
     const base = HC.sanitizeHttpsUrl(CONFIG.backendUrl).replace(/\/+$/, "");
     if (!base) return null;
     const qs = new URLSearchParams();
@@ -821,6 +855,8 @@ async function fetchBackendPlace({ name = "", address = "", lat, lng, placeId = 
     if (Number.isFinite(lat) && Number.isFinite(lng)) {
         qs.set("lat", lat.toFixed(6));
         qs.set("lng", lng.toFixed(6));
+    } else if (Number.isFinite(nearLat) && Number.isFinite(nearLng)) {
+        qs.set("near", `${nearLat.toFixed(2)},${nearLng.toFixed(2)}`);
     }
     const res = await fetch(`${base}/hours/place?${qs}`);
     if (!res.ok) return null;
@@ -931,6 +967,8 @@ async function selectCandidate(item, { pan = true } = {}) {
             address: item.address,
             lat: item.lat,
             lng: item.lng,
+            nearLat: item.nearLat,
+            nearLng: item.nearLng,
         });
         if (stale()) return;
         if (backendHit) {
@@ -950,11 +988,11 @@ async function selectCandidate(item, { pan = true } = {}) {
     if (CONFIG.mapsApiKey) {
         try {
             const query = [item.name, item.address].filter(Boolean).join(", ");
-            const googlePlace = await fetchGoogleFallback(query, item.lat, item.lng);
+            const googlePlace = await fetchGoogleFallback(query, item.lat ?? item.nearLat, item.lng ?? item.nearLng);
             if (stale()) return;
             if (googlePlace) {
                 if (Number.isFinite(googlePlace.lat) && Number.isFinite(googlePlace.lng)) {
-                    focusPin(googlePlace.lat, googlePlace.lng, false);
+                    focusPin(googlePlace.lat, googlePlace.lng, pan && !Number.isFinite(item.lat));
                 }
                 savePrefs({ placeId: googlePlace.placeId });
                 setPlace(googlePlace);
@@ -1245,18 +1283,35 @@ function renderSearchOptions(items) {
     searchInput.setAttribute("aria-expanded", "true");
 }
 
-function searchAppleCandidates(query) {
+function searchAppleCandidates(query, signal) {
     return new Promise((resolve) => {
-        if (!asearch || !amap) {
+        if (!asearch || !amap || signal?.aborted) {
             resolve([]);
             return;
         }
-        asearch.search(query, (err, data) => {
+        let settled = false;
+        let reqId = null;
+        const finish = (items) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            signal?.removeEventListener("abort", onAbort);
+            resolve(items);
+        };
+        const onAbort = () => {
+            if (reqId != null && typeof asearch.cancel === "function") {
+                try { asearch.cancel(reqId); } catch { /* ignore */ }
+            }
+            finish([]);
+        };
+        const timer = setTimeout(onAbort, 4000);
+        signal?.addEventListener("abort", onAbort, { once: true });
+        reqId = asearch.search(query, (err, data) => {
             if (err || !data?.places) {
-                resolve([]);
+                finish([]);
                 return;
             }
-            resolve(data.places.slice(0, 6).map((p) => ({
+            finish(data.places.slice(0, 6).map((p) => ({
                 applePlace: true,
                 name: p.name || "Place",
                 address: p.formattedAddress || "",
@@ -1274,7 +1329,7 @@ async function runSearch(query) {
     const center = getMapCenter();
 
     if (mapMode === "apple" && asearch) {
-        const aItems = await searchAppleCandidates(query);
+        const aItems = await searchAppleCandidates(query, signal);
         if (!signal.aborted && aItems.length) {
             renderSearchOptions(aItems);
             return;
@@ -1707,12 +1762,33 @@ const initialPlaceId = urlPlaceId || savedPlaceId;
 if (initialPlaceId && PLACE_ID_RE.test(initialPlaceId)) {
     // Load the saved or requested place immediately in parallel with the map instead of flashing the sample place.
     selectCandidate({ placeId: initialPlaceId, name: initialPlaceName || "place" }, { pan: Boolean(urlPlaceId) })
-        .then(() => { if (state.place === SAMPLE_PLACE) setPlace(SAMPLE_PLACE); });
+        .then(() => {
+            if (state.place !== SAMPLE_PLACE) return;
+            if (!urlPlaceId) savePrefs({ placeId: "" });
+            setPlace(SAMPLE_PLACE);
+            if (urlPlaceId) {
+                $("actionNote").textContent = "Couldn't load that shared place link. Showing sample place instead.";
+            }
+        });
 } else if (initialPlaceName.length >= 2) {
     const bias = validCenter(loadPrefs().center);
-    selectCandidate({ name: initialPlaceName, lat: bias.lat, lng: bias.lng }, { pan: true })
-        .then(() => { if (state.place === SAMPLE_PLACE) setPlace(SAMPLE_PLACE); });
+    selectCandidate({ name: initialPlaceName, nearLat: bias.lat, nearLng: bias.lng }, { pan: true })
+        .then(() => {
+            if (state.place !== SAMPLE_PLACE) return;
+            setPlace(SAMPLE_PLACE);
+            $("actionNote").textContent = `Couldn't find "${initialPlaceName}". Showing sample place instead.`;
+        });
 } else {
     setPlace(SAMPLE_PLACE);
 }
 initMap();
+
+// Keep "Open now" and the red now-line live while the tab stays open.
+function refreshLiveClock() {
+    if (document.hidden) return;
+    const now = placeNow(state.place.utcOffsetMinutes, new Date(), state.place.timeZone);
+    const key = `${now.date.y}-${now.date.m}-${now.date.d}-${now.minutes}`;
+    if (key !== lastRenderedClock) renderCalendar();
+}
+setInterval(refreshLiveClock, 60000);
+document.addEventListener("visibilitychange", refreshLiveClock);

@@ -313,6 +313,12 @@
             `T${p(dt.getUTCHours())}${p(dt.getUTCMinutes())}00`;
     }
 
+    /** RFC 5545 §3.2.19: UTC uses trailing Z without TZID; IANA zones use TZID. */
+    function icsDateTimeProp(prop, timeZone, date, minutes) {
+        const stamp = icsLocal(date, minutes);
+        return timeZone === "UTC" ? `${prop}:${stamp}Z` : `${prop};TZID=${timeZone}:${stamp}`;
+    }
+
     function icsUtc(date) {
         return date.toISOString().replace(/[-:]/g, "").replace(/\.\d{3}/, "");
     }
@@ -462,13 +468,13 @@
                 "BEGIN:VEVENT",
                 `UID:${hash(key)}-${byday.replace(/,/g, "")}-${g.start}-${g.end}@9-5.app`,
                 `DTSTAMP:${icsUtc(now)}`,
-                `DTSTART;TZID=${timeZone}:${icsLocal(base, g.start)}`,
-                `DTEND;TZID=${timeZone}:${icsLocal(base, g.end)}`,
+                icsDateTimeProp("DTSTART", timeZone, base, g.start),
+                icsDateTimeProp("DTEND", timeZone, base, g.end),
                 `RRULE:FREQ=WEEKLY;BYDAY=${byday}`,
             );
             for (const h of holidaysList) {
                 if (g.days.includes(h.dow) && Date.UTC(h.y, h.m - 1, h.d) > baseMs) {
-                    lines.push(`EXDATE;TZID=${timeZone}:${icsLocal(h, g.start)}`);
+                    lines.push(icsDateTimeProp("EXDATE", timeZone, h, g.start));
                 }
             }
             lines.push(`SUMMARY:${escapeText(`${name} (Open)`)}`);
@@ -492,8 +498,8 @@
                         "BEGIN:VEVENT",
                         `UID:${hash(key)}-hol-${h.key}-${r.start}-${r.end}@9-5.app`,
                         `DTSTAMP:${icsUtc(now)}`,
-                        `DTSTART;TZID=${timeZone}:${icsLocal(h, r.start)}`,
-                        `DTEND;TZID=${timeZone}:${icsLocal(h, r.end)}`,
+                        icsDateTimeProp("DTSTART", timeZone, h, r.start),
+                        icsDateTimeProp("DTEND", timeZone, h, r.end),
                         `SUMMARY:${escapeText(`${name} — Holiday Hours (${h.name})`)}`,
                     );
                     if (address) lines.push(`LOCATION:${escapeText(address)}`);

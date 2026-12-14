@@ -156,7 +156,12 @@
             week = readHours(root);
         }
         const ftid = (location.href.match(/!1s(0x[0-9a-f]+:0x[0-9a-f]+)/i) || [])[1] || "";
-        return { name, address, week, ftid, url: location.href.split("?")[0] };
+        const pinCoord = location.href.match(/!3d(-?\d+(?:\.\d+)?)!4d(-?\d+(?:\.\d+)?)/);
+        const viewCoord = !pinCoord ? location.href.match(/@(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)/) : null;
+        const coordMatch = pinCoord || viewCoord;
+        const lat = coordMatch ? Number(coordMatch[1]) : NaN;
+        const lng = coordMatch ? Number(coordMatch[2]) : NaN;
+        return { name, address, week, ftid, lat, lng, url: location.href.split("?")[0] };
     }
 
     // ---------- Calendar actions ----------
@@ -187,6 +192,11 @@
         const base = HC.sanitizeHttpsUrl(CONFIG.backendUrl).replace(/\/+$/, "");
         if (!base) throw new Error("Invalid backend URL");
         const q = new URLSearchParams({ q: [place.name, place.address].filter(Boolean).join(", ").slice(0, 200) });
+        if (place.name) q.set("name", place.name.slice(0, 140));
+        if (Number.isFinite(place.lat) && Number.isFinite(place.lng)) {
+            q.set("lat", place.lat.toFixed(6));
+            q.set("lng", place.lng.toFixed(6));
+        }
         const res = await fetch(`${base}/hours/resolve?${q}`);
         if (!res.ok) throw new Error(`Lookup failed (HTTP ${res.status})`);
         const { placeId } = await res.json();

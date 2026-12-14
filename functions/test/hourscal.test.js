@@ -134,6 +134,18 @@ test("US holiday calculator and ICS holiday EXDATE + Closed/Modified events", ()
     assert.doesNotMatch(onXmas, /EXDATE;TZID=America\/New_York:20261225T093000/);
     assert.match(onXmas, /EXDATE;TZID=America\/New_York:20270101T093000\r\n/);
     assert.match(onXmas, /DTSTART;VALUE=DATE:20261225\r\nDTEND;VALUE=DATE:20261226\r\nSUMMARY:Beverly Bootstraps Thrift Shop — Closed \(Christmas Day\)\r\n/);
+
+    // RFC 5545 §3.2.19: UTC uses trailing Z without TZID=UTC.
+    const utcIcs = HC.buildIcs({
+        name: "UTC Cafe",
+        days: HC.parseWeek(BEVERLY).days,
+        timeZone: "UTC",
+        now: NOW,
+        holidays: "major",
+    }).replace(/\r\n /g, "");
+    assert.doesNotMatch(utcIcs, /TZID=UTC/);
+    assert.match(utcIcs, /DTSTART:20261130T093000Z\r\n/);
+    assert.match(utcIcs, /EXDATE:20261225T093000Z\r\n/);
 });
 
 test("overnight ranges end on the next day", () => {

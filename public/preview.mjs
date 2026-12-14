@@ -55,7 +55,7 @@ export function blocksForWeekday(days, weekday) {
     const prev = (weekday + 6) % 7;
     for (const r of days[prev] || []) {
         if (r.end > 1440) {
-            out.push({ start: 0, end: r.end - 1440, rangeStart: r.start, rangeEnd: r.end, carry: true });
+            out.push({ start: 0, end: Math.min(r.end - 1440, 1440), rangeStart: r.start, rangeEnd: r.end, carry: true });
         }
     }
     return out.sort((a, b) => a.start - b.start);
