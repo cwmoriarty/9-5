@@ -18,6 +18,7 @@ const {
     parseHereOpeningHours,
     parseUtcOffsetString,
     signMapKitToken,
+    isCloudflareIp,
 } = require("./providers");
 
 const PLACES_API_KEY = defineSecret("PLACES_API_KEY");
@@ -30,7 +31,7 @@ const PLACE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const GOOGLE_ID_RE = /^[A-Za-z0-9_-]{10,300}$/;
 const HERE_ID_RE = /^here:[A-Za-z0-9:_-]{8,240}$/;
 const OSM_ID_RE = /^osm-(node|way|relation)-(\d{1,18})$/;
-const DETAILS_FIELDS = "id,displayName,formattedAddress,businessStatus,regularOpeningHours,timeZone,utcOffsetMinutes,googleMapsUri";
+const DETAILS_FIELDS = "id,displayName,formattedAddress,location,businessStatus,regularOpeningHours,timeZone,utcOffsetMinutes,googleMapsUri";
 
 const ALLOWED_ORIGINS = new Set([
     "https://9-5.app",
@@ -146,12 +147,16 @@ async function lookupOsmPlace({ name, lat, lng }) {
         if (!parsed) continue;
         const address = formatOsmAddress(el.tags);
         const osmId = `osm-${el.type || "node"}-${el.id}`;
+        const eLat = el.lat ?? el.center?.lat;
+        const eLng = el.lon ?? el.center?.lon;
         return {
             feedId: osmId,
             placeId: osmId,
             name: elName,
             address,
             url: googleSearchUrl(elName, address),
+            lat: Number.isFinite(eLat) ? eLat : null,
+            lng: Number.isFinite(eLng) ? eLng : null,
             timeZone: "",
             utcOffsetMinutes: null,
             businessStatus: "OPERATIONAL",
@@ -165,34 +170,44 @@ async function lookupOsmPlace({ name, lat, lng }) {
 async function getOsmDetailsById(osmId, timeZone = "UTC") {
     const m = OSM_ID_RE.exec(osmId);
     if (!m) return null;
-    const [, kind, numId] = m;
-    const query = `[out:json][timeout:5];${kind}(${numId});out tags center;`;
-    let data;
-    try {
-        data = await Promise.any(["https://overpass.kumi.systems/api/interpreter", "https://overpass-api.de/api/interpreter"]
-            .map((endpoint) => fetchJson(endpoint, {
-                method: "POST",
-                headers: { "Content-Type": "application/x-www-form-urlencoded" },
-                body: new URLSearchParams({ data: query }).toString(),
-                timeoutMs: 4500,
-            })));
-    } catch {
-        return null;
-    }
-    const el = data.elements?.[0];
-    if (!el) return null;
-    const name = el.tags?.name || "Place";
-    const address = formatOsmAddress(el.tags);
-    const parsed = parseOsmOpeningHoursFull(el.tags?.opening_hours);
-    const days = parsed?.days || new Array(7).fill(undefined);
+    const base = await getOrFetch(detailsCache, inFlightDetails, osmId, DETAILS_TTL_MS, async () => {
+        const [, kind, numId] = m;
+        const query = `[out:json][timeout:5];${kind}(${numId});out tags center;`;
+        let data;
+        try {
+            data = await Promise.any(["https://overpass.kumi.systems/api/interpreter", "https://overpass-api.de/api/interpreter"]
+                .map((endpoint) => fetchJson(endpoint, {
+                    method: "POST",
+                    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+                    body: new URLSearchParams({ data: query }).toString(),
+                    timeoutMs: 4500,
+                })));
+        } catch {
+            return null;
+        }
+        const el = data.elements?.[0];
+        if (!el) return null;
+        const name = el.tags?.name || "Place";
+        const address = formatOsmAddress(el.tags);
+        const parsed = parseOsmOpeningHoursFull(el.tags?.opening_hours);
+        const days = parsed?.days || new Array(7).fill(undefined);
+        const eLat = el.lat ?? el.center?.lat;
+        const eLng = el.lon ?? el.center?.lon;
+        return {
+            id: osmId,
+            name,
+            address,
+            url: googleSearchUrl(name, address),
+            lat: Number.isFinite(eLat) ? eLat : null,
+            lng: Number.isFinite(eLng) ? eLng : null,
+            days,
+            publicHoliday: parsed?.publicHoliday,
+        };
+    });
+    if (!base) return null;
     return {
-        id: osmId,
-        name,
-        address,
-        url: googleSearchUrl(name, address),
+        ...base,
         timeZone: HC.isValidTimeZone(timeZone) ? timeZone : "UTC",
-        days,
-        publicHoliday: parsed?.publicHoliday,
     };
 }
 
@@ -205,12 +220,16 @@ function hereItemToModel(item) {
     const address = stripHereAddressPrefix(name, item.address?.label);
     const tzName = HC.isValidTimeZone(item.timeZone?.name) ? item.timeZone.name : "";
     const utcOffsetMinutes = parseUtcOffsetString(item.timeZone?.utcOffset);
+    const pLat = item.position?.lat;
+    const pLng = item.position?.lng;
     return {
         feedId: HERE_ID_RE.test(item.id || "") ? item.id : "",
         placeId: HERE_ID_RE.test(item.id || "") ? item.id : "",
         name,
         address,
         url: googleSearchUrl(name, address),
+        lat: Number.isFinite(pLat) ? pLat : null,
+        lng: Number.isFinite(pLng) ? pLng : null,
         timeZone: tzName,
         utcOffsetMinutes,
         businessStatus: "OPERATIONAL",
@@ -241,29 +260,37 @@ async function lookupHerePlace({ name, address, lat, lng }) {
     return null;
 }
 
-async function getHereDetailsById(hereId) {
-    const apiKey = HERE_API_KEY.value() || process.env.HERE_API_KEY;
-    if (!apiKey || !hereDailyBudget.consume()) {
-        const err = new Error("HERE unavailable");
-        err.status = 404;
-        throw err;
-    }
-    const params = new URLSearchParams({ id: hereId, show: "tz", apiKey });
-    const item = await fetchJson(`https://lookup.search.hereapi.com/v1/lookup?${params}`, { timeoutMs: 5000 });
-    const name = item.title || "Place";
-    const address = stripHereAddressPrefix(name, item.address?.label);
-    const timeZone = HC.isValidTimeZone(item.timeZone?.name)
-        ? item.timeZone.name
-        : HC.offsetToTimeZone(parseUtcOffsetString(item.timeZone?.utcOffset));
-    const days = parseHereOpeningHours(item.openingHours) || new Array(7).fill(undefined);
-    return {
-        id: hereId,
-        name,
-        address,
-        url: googleSearchUrl(name, address),
-        timeZone,
-        days,
-    };
+function getHereDetailsById(hereId) {
+    return getOrFetch(detailsCache, inFlightDetails, hereId, DETAILS_TTL_MS, async () => {
+        const apiKey = HERE_API_KEY.value() || process.env.HERE_API_KEY;
+        if (!apiKey || !hereDailyBudget.consume()) {
+            const err = new Error("HERE unavailable");
+            err.status = 404;
+            throw err;
+        }
+        const params = new URLSearchParams({ id: hereId, show: "tz", apiKey });
+        const item = await fetchJson(`https://lookup.search.hereapi.com/v1/lookup?${params}`, { timeoutMs: 5000 });
+        const name = item.title || "Place";
+        const address = stripHereAddressPrefix(name, item.address?.label);
+        const utcOffsetMinutes = parseUtcOffsetString(item.timeZone?.utcOffset);
+        const timeZone = HC.isValidTimeZone(item.timeZone?.name)
+            ? item.timeZone.name
+            : HC.offsetToTimeZone(utcOffsetMinutes);
+        const days = parseHereOpeningHours(item.openingHours) || new Array(7).fill(undefined);
+        const pLat = item.position?.lat;
+        const pLng = item.position?.lng;
+        return {
+            id: hereId,
+            name,
+            address,
+            url: googleSearchUrl(name, address),
+            lat: Number.isFinite(pLat) ? pLat : null,
+            lng: Number.isFinite(pLng) ? pLng : null,
+            timeZone,
+            utcOffsetMinutes,
+            days,
+        };
+    });
 }
 
 // ---------- Tier 3: Google Places API (1,000/mo free, capped at 30/day = $0) ----------
@@ -319,12 +346,16 @@ function googlePlaceToWaterfallModel(place) {
     const days = businessStatus === "CLOSED_PERMANENTLY"
         ? Array.from({ length: 7 }, () => [])
         : HC.periodsToDays(place.regularOpeningHours?.periods);
+    const gLat = place.location?.latitude;
+    const gLng = place.location?.longitude;
     return {
         feedId: place.id,
         placeId: place.id,
         name,
         address,
         url: place.googleMapsUri || googleSearchUrl(name, address),
+        lat: Number.isFinite(gLat) ? gLat : null,
+        lng: Number.isFinite(gLng) ? gLng : null,
         timeZone,
         utcOffsetMinutes,
         businessStatus,
@@ -379,8 +410,10 @@ function detailsModelToWaterfall(m) {
         name: m.name,
         address: m.address,
         url: m.url,
+        lat: Number.isFinite(m.lat) ? m.lat : null,
+        lng: Number.isFinite(m.lng) ? m.lng : null,
         timeZone: m.timeZone && m.timeZone !== "UTC" ? m.timeZone : "",
-        utcOffsetMinutes: null,
+        utcOffsetMinutes: Number.isFinite(m.utcOffsetMinutes) ? m.utcOffsetMinutes : null,
         businessStatus: "OPERATIONAL",
         days: m.days,
         ...(m.publicHoliday !== undefined ? { publicHoliday: m.publicHoliday } : {}),
@@ -427,16 +460,14 @@ function detailsToIcs(place, now = new Date(), holidays = "") {
 // ---------- HTTP routing, CORS, and rate limiting ----------
 
 function clientIp(req) {
-    const cf = req.headers["cf-connecting-ip"];
-    if (typeof cf === "string" && cf) return cf.trim();
-    const fastly = req.headers["fastly-client-ip"];
-    if (typeof fastly === "string" && fastly) return fastly.trim();
-    const xff = req.headers["x-forwarded-for"];
-    if (typeof xff === "string" && xff) {
-        const parts = xff.split(",").map((s) => s.trim()).filter(Boolean);
-        if (parts.length) return parts[parts.length - 1];
-    }
-    return req.ip || "unknown";
+    const fastly = typeof req.headers["fastly-client-ip"] === "string" ? req.headers["fastly-client-ip"].trim() : "";
+    const xffRaw = typeof req.headers["x-forwarded-for"] === "string" ? req.headers["x-forwarded-for"] : "";
+    const xffParts = xffRaw ? xffRaw.split(",").map((s) => s.trim()).filter(Boolean) : [];
+    const peerIp = fastly || (xffParts.length ? xffParts[xffParts.length - 1] : "") || req.ip || "";
+    const cf = typeof req.headers["cf-connecting-ip"] === "string" ? req.headers["cf-connecting-ip"].trim() : "";
+    // Only trust CF-Connecting-IP when the connecting peer is actually a Cloudflare edge IP.
+    if (cf && isCloudflareIp(peerIp)) return cf;
+    return peerIp || "unknown";
 }
 
 function applyCors(req, res, isRestrictedJson) {
@@ -619,4 +650,4 @@ exports.hours = onRequest(
     },
 );
 
-exports._test = { detailsToIcs, nameMatches, ALLOWED_RESOLVE_ORIGINS: ALLOWED_ORIGINS };
+exports._test = { detailsToIcs, nameMatches, clientIp, ALLOWED_RESOLVE_ORIGINS: ALLOWED_ORIGINS };

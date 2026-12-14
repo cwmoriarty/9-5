@@ -65,7 +65,7 @@ export function blocksForWeekday(days, weekday) {
  * Visible hour window. Starts from sunblock's 8 AM–8 PM and widens to fit the
  * hours, in 2-hour steps, so the gutter divides into evenly spaced labels.
  */
-export function timeWindow(days) {
+export function timeWindow(days, extraRanges = []) {
     let lo = 8 * 60;
     let hi = 20 * 60;
     for (let d = 0; d < 7; d++) {
@@ -73,6 +73,11 @@ export function timeWindow(days) {
             lo = Math.min(lo, b.start);
             hi = Math.max(hi, b.end);
         }
+    }
+    for (const r of extraRanges || []) {
+        lo = Math.min(lo, r.start);
+        hi = Math.max(hi, Math.min(r.end, 1440));
+        if (r.end > 1440) lo = 0;
     }
     let startHour = Math.floor(lo / 120) * 2;
     let endHour = Math.min(24, Math.ceil(hi / 120) * 2);
@@ -126,11 +131,29 @@ export function layoutDay({ blocks, samples, win }) {
 }
 
 /**
- * Current date and time at the place. Uses the place's UTC offset when known,
- * otherwise the browser's local time.
+ * Current date and time at the place. Prefers the place's IANA timeZone (DST-aware),
+ * then its UTC offset when known, otherwise the browser's local time.
  */
-export function placeNow(utcOffsetMinutes, now = new Date()) {
+export function placeNow(utcOffsetMinutes, now = new Date(), timeZone = "") {
     let y; let m; let d; let minutes;
+    if (timeZone && typeof timeZone === "string") {
+        try {
+            const parts = Object.fromEntries(new Intl.DateTimeFormat("en-US", {
+                timeZone,
+                year: "numeric",
+                month: "numeric",
+                day: "numeric",
+                hour: "numeric",
+                minute: "numeric",
+                hourCycle: "h23",
+            }).formatToParts(now).map((p) => [p.type, p.value]));
+            y = Number(parts.year);
+            m = Number(parts.month) - 1;
+            d = Number(parts.day);
+            minutes = (Number(parts.hour) % 24) * 60 + Number(parts.minute);
+            return { date: { y, m, d }, minutes, weekday: new Date(Date.UTC(y, m, d)).getUTCDay() };
+        } catch { /* fall back below */ }
+    }
     if (Number.isFinite(utcOffsetMinutes)) {
         const shifted = new Date(now.getTime() + utcOffsetMinutes * 60000);
         y = shifted.getUTCFullYear(); m = shifted.getUTCMonth(); d = shifted.getUTCDate();

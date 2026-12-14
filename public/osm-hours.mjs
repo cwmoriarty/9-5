@@ -36,7 +36,7 @@ function expandDaySpec(spec) {
 function parseTimeRanges(str) {
     const t = str.trim().toLowerCase();
     if (t === "off" || t === "closed") return [];
-    if (t === "open" || t === "00:00-24:00") return [{ start: 0, end: 1440 }];
+    if (t === "open" || t === "24/7" || t === "00:00-24:00") return [{ start: 0, end: 1440 }];
     const ranges = [];
     for (const seg of t.split(",")) {
         const m = RANGE_RE.exec(seg.trim());

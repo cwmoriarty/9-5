@@ -53,3 +53,18 @@ test("DailyBudget caps daily calls and resets on next UTC day", () => {
     assert.equal(budget.consume(d1), false);
     assert.equal(budget.consume(d2), true);
 });
+
+test("clientIp rejects spoofed CF-Connecting-IP on direct origin requests", () => {
+    const { _test } = require("../index");
+    // Direct attacker spoofing CF-Connecting-IP -> ignored because fastly-client-ip is not Cloudflare
+    assert.equal(_test.clientIp({
+        headers: { "cf-connecting-ip": "1.1.1.1", "fastly-client-ip": "203.0.113.42" },
+        ip: "203.0.113.42",
+    }), "203.0.113.42");
+
+    // Legitimate Cloudflare Worker hop -> trusted because fastly-client-ip is a Cloudflare edge IP
+    assert.equal(_test.clientIp({
+        headers: { "cf-connecting-ip": "198.51.100.77", "fastly-client-ip": "172.64.12.9" },
+        ip: "172.64.12.9",
+    }), "198.51.100.77");
+});

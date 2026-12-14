@@ -42,11 +42,16 @@ function applyApiCors(request, headers, isPublicIcs) {
     return false;
 }
 
+const OSM_ICS_PATH_RE = /^\/hours\/osm-(?:node|way|relation)-\d{1,18}\.ics$/;
+const SAFE_TZ_RE = /^[A-Za-z0-9_+-]+(?:\/[A-Za-z0-9_+-]+)*$/;
+
 function canonicalizeQuery(path, searchParams, isIcs) {
     const out = new URLSearchParams();
     if (isIcs) {
-        const tz = (searchParams.get("tz") || "").trim().slice(0, 64);
-        if (tz) out.set("tz", tz);
+        if (OSM_ICS_PATH_RE.test(path)) {
+            const tz = (searchParams.get("tz") || "").trim().slice(0, 64);
+            if (tz && SAFE_TZ_RE.test(tz)) out.set("tz", tz);
+        }
         const hol = (searchParams.get("holidays") || "").trim().toLowerCase();
         if (hol === "major" || hol === "us" || hol === "none") out.set("holidays", hol);
     } else if (path === "/hours/place") {
@@ -173,7 +178,7 @@ export default {
 
             const canonicalSearch = canonicalizeQuery(path, url.searchParams, isIcs);
             // Hash canonical path+query so KV keys stay fixed-length (67 bytes) and never hit KV's 512-byte key cap.
-            const kvKey = "v4:" + await sha256Hex(path + canonicalSearch);
+            const kvKey = "v5:" + await sha256Hex(path + canonicalSearch);
             const cacheKey = new Request("https://cache.9-5.internal/" + kvKey, { method: "GET" });
             const edgeCache = caches.default;
             const isHead = request.method === "HEAD";

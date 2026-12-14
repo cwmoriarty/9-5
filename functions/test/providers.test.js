@@ -9,6 +9,7 @@ const {
     parseHereOpeningHours,
     parseUtcOffsetString,
     signMapKitToken,
+    isCloudflareIp,
 } = require("../providers");
 
 test("parseHereOpeningHours converts structured HERE v7 hours", () => {
@@ -71,6 +72,17 @@ test("parseOsmOpeningHours, PH rules, stripHereAddressPrefix, and parseUtcOffset
 
     const phHours = parseOsmOpeningHoursFull("Mo-Fr 08:00-18:00; PH 10:00-14:00");
     assert.deepEqual(phHours.publicHoliday, [{ start: 600, end: 840 }]);
+
+    const ph247 = parseOsmOpeningHoursFull("24/7; PH off");
+    assert.ok(ph247);
+    assert.deepEqual(ph247.days[2], [{ start: 0, end: 1440 }]);
+    assert.deepEqual(ph247.publicHoliday, []);
+
+    assert.equal(isCloudflareIp("104.16.12.34"), true);
+    assert.equal(isCloudflareIp("172.64.5.9"), true);
+    assert.equal(isCloudflareIp("2606:4700::1"), true);
+    assert.equal(isCloudflareIp("203.0.113.9"), false);
+    assert.equal(isCloudflareIp("8.8.8.8"), false);
 
     assert.equal(stripHereAddressPrefix("Atomic Cafe", "Atomic Cafe, 265 Cabot St, Beverly, MA"), "265 Cabot St, Beverly, MA");
     assert.equal(stripHereAddressPrefix("Atomic Cafe", "265 Cabot St, Beverly, MA"), "265 Cabot St, Beverly, MA");

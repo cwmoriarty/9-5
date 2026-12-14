@@ -119,6 +119,21 @@ test("US holiday calculator and ICS holiday EXDATE + Closed/Modified events", ()
     const unfoldedMod = icsMod.replace(/\r\n /g, "");
     assert.match(unfoldedMod, /EXDATE;TZID=America\/New_York:20261225T093000\r\n/);
     assert.match(unfoldedMod, /DTSTART;TZID=America\/New_York:20261225T100000\r\nDTEND;TZID=America\/New_York:20261225T140000\r\nSUMMARY:Corner Bakery — Holiday Hours \(Christmas Day\)\r\n/);
+
+    // Subscribing ON a holiday advances DTSTART to the next open non-holiday date so DTSTART never collides with EXDATE.
+    const onXmas = HC.buildIcs({
+        name: "Beverly Bootstraps Thrift Shop",
+        address: "198 Rantoul St, Beverly, MA 01915",
+        days: HC.parseWeek(BEVERLY).days,
+        timeZone: "America/New_York",
+        key: "0x89e3:0x1",
+        now: new Date("2026-12-25T15:00:00Z"),
+        holidays: "major",
+    }).replace(/\r\n /g, "");
+    assert.match(onXmas, /DTSTART;TZID=America\/New_York:20261228T093000\r\n/);
+    assert.doesNotMatch(onXmas, /EXDATE;TZID=America\/New_York:20261225T093000/);
+    assert.match(onXmas, /EXDATE;TZID=America\/New_York:20270101T093000\r\n/);
+    assert.match(onXmas, /DTSTART;VALUE=DATE:20261225\r\nDTEND;VALUE=DATE:20261226\r\nSUMMARY:Beverly Bootstraps Thrift Shop — Closed \(Christmas Day\)\r\n/);
 });
 
 test("overnight ranges end on the next day", () => {

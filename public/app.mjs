@@ -126,14 +126,32 @@ function holidayPolicySummary(place = state.place) {
     return "Regular weekly hours — check holiday hours before going";
 }
 
+const SHORT_HOLIDAY_NAMES = {
+    "New Year's Day": "New Year's",
+    "Martin Luther King Jr. Day": "MLK Jr.",
+    "Presidents' Day": "Presidents'",
+    "Memorial Day": "Memorial",
+    "Juneteenth": "Juneteenth",
+    "Independence Day": "July 4",
+    "Labor Day": "Labor Day",
+    "Columbus Day": "Columbus",
+    "Veterans Day": "Veterans",
+    "Thanksgiving Day": "Thanksgiving",
+    "Christmas Day": "Christmas",
+};
+
+function shortHolidayName(name) {
+    return SHORT_HOLIDAY_NAMES[name] || String(name || "Holiday").replace(/ Day$/, "");
+}
+
 function renderCalendar() {
     const { place } = state;
-    const now = placeNow(place.utcOffsetMinutes);
+    const now = placeNow(place.utcOffsetMinutes, new Date(), place.timeZone);
     const weekStart = state.dayOffset - now.weekday; // Sunday–Saturday like macOS Calendar week view
     const dates = Array.from({ length: VISIBLE_DAYS }, (_, i) => addDays(now.date, weekStart + i));
     const todayKey = addDays(now.date, 0).key;
     const holRule = activeHolidayRule(place);
-    const win = timeWindow(place.days);
+    const win = timeWindow(place.days, holRule.ranges);
 
     $("prevDaysBtn").disabled = state.dayOffset <= 0;
     $("todayBtn").disabled = state.dayOffset === 0;
@@ -167,11 +185,11 @@ function renderCalendar() {
         const { applied, notice } = dayHolidays[i];
         const cell = el("div", "allday-cell");
         if (applied && holRule.ranges.length > 0) {
-            cell.textContent = `${applied.name.split(" ")[0]} · ${allDayLabel(holRule.ranges)}`;
+            cell.textContent = `${shortHolidayName(applied.name)} · ${allDayLabel(holRule.ranges)}`;
             cell.title = `${applied.name}: ${HC.formatDay(holRule.ranges)}`;
             cell.dataset.holiday = "modified";
         } else if (applied && Array.isArray(ranges) && ranges.length > 0) {
-            cell.textContent = `Closed · ${applied.name.replace(/ Day$/, "")}`;
+            cell.textContent = `Closed · ${shortHolidayName(applied.name)}`;
             cell.title = `Marked closed for ${applied.name}`;
             cell.dataset.holiday = "closed";
         } else {
@@ -262,7 +280,7 @@ function renderCalendar() {
             btn.title = `${place.name} — Closed (${applied.name})`;
             btn.append(
                 el("span", "event-sunblock-text", place.name),
-                el("span", "event-time", `Closed · ${applied.name.replace(/ Day$/, "")}`),
+                el("span", "event-time", `Closed · ${shortHolidayName(applied.name)}`),
             );
             btn.addEventListener("click", () => openInspector(d, { holidayClosed: applied }));
             layer.append(btn);
@@ -305,7 +323,17 @@ function renderStatus(now) {
     $("placeLabel").textContent = place.name;
     const sub = $("placeSubline");
     sub.replaceChildren();
-    const status = openStatus(place.days, now.weekday, now.minutes);
+    const holRule = activeHolidayRule(place);
+    const todayKey = addDays(now.date, 0).key;
+    const yestKey = addDays(now.date, -1).key;
+    const todayHol = holRule.mode ? HC.holidayOnDateKey(todayKey, holRule.mode) : null;
+    const yestHol = holRule.mode ? HC.holidayOnDateKey(yestKey, holRule.mode) : null;
+    const effectiveDays = [...place.days];
+    if (todayHol) effectiveDays[now.weekday] = holRule.ranges;
+    if (yestHol) effectiveDays[(now.weekday + 6) % 7] = holRule.ranges;
+    const status = openStatus(effectiveDays, now.weekday, now.minutes);
+    const normallyOpenToday = Array.isArray(place.days[now.weekday]) && place.days[now.weekday].length > 0;
+
     if (place.businessStatus === "CLOSED_PERMANENTLY") {
         const s = el("span", null, "Permanently closed");
         s.dataset.open = "false";
@@ -315,9 +343,14 @@ function renderStatus(now) {
         s.dataset.open = "false";
         sub.append(s);
     } else if (status.open) {
-        const s = el("span", null, "Open now");
+        const label = todayHol && holRule.ranges.length > 0 ? "Open now (holiday hours)" : "Open now";
+        const s = el("span", null, label);
         s.dataset.open = "true";
         sub.append(s, status.closes == null ? "" : ` · closes ${longTime(status.closes)}`);
+    } else if (todayHol && normallyOpenToday && holRule.ranges.length === 0) {
+        const s = el("span", null, `Closed today (${todayHol.name})`);
+        s.dataset.open = "false";
+        sub.append(s);
     } else if (status.known) {
         const s = el("span", null, "Closed now");
         s.dataset.open = "false";
@@ -567,6 +600,8 @@ function setPlace(place) {
             .then((d) => {
                 if (d?.placeId && PLACE_ID_RE.test(d.placeId) && state.place === place) {
                     place.placeId = d.placeId;
+                    savePrefs({ placeId: d.placeId });
+                    syncUrl(place);
                     syncLinks();
                 }
             })
@@ -797,8 +832,8 @@ async function fetchBackendPlace({ name = "", address = "", lat, lng, placeId = 
         address: d.address || address || "",
         businessStatus: d.businessStatus || "",
         url: d.url || googleSearchUrl(d.name || name, d.address || address),
-        lat,
-        lng,
+        lat: Number.isFinite(d.lat) ? d.lat : lat,
+        lng: Number.isFinite(d.lng) ? d.lng : lng,
         timeZone: HC.isValidTimeZone(d.timeZone) ? d.timeZone : "",
         utcOffsetMinutes: Number.isFinite(d.utcOffsetMinutes) ? d.utcOffsetMinutes : null,
         days: d.days.map((r) => (r == null ? undefined : r)),
@@ -855,7 +890,7 @@ async function selectCandidate(item, { pan = true } = {}) {
                 showLookupFailed();
                 return;
             }
-            if (Number.isFinite(p.lat) && Number.isFinite(p.lng)) focusPin(p.lat, p.lng, false);
+            if (Number.isFinite(p.lat) && Number.isFinite(p.lng)) focusPin(p.lat, p.lng, pan);
             if (p.placeId) savePrefs({ placeId: p.placeId });
             setPlace(p);
             setMapStatus(p.name);
@@ -899,6 +934,9 @@ async function selectCandidate(item, { pan = true } = {}) {
         });
         if (stale()) return;
         if (backendHit) {
+            if (Number.isFinite(backendHit.lat) && Number.isFinite(backendHit.lng)) {
+                focusPin(backendHit.lat, backendHit.lng, pan && !Number.isFinite(item.lat));
+            }
             if (backendHit.placeId) savePrefs({ placeId: backendHit.placeId });
             setPlace(backendHit);
             setMapStatus(backendHit.name);
@@ -1190,8 +1228,9 @@ function renderSearchOptions(items) {
             el("span", "search-option-name", item.name),
             item.address ? el("span", "search-option-sub", item.address) : null,
         );
-        li.addEventListener("mousedown", (e) => {
-            e.preventDefault();
+        // Keep input focused on pointer down; trigger selection on click so VoiceOver/touch work cleanly.
+        li.addEventListener("mousedown", (e) => e.preventDefault());
+        li.addEventListener("click", () => {
             searchInput.value = item.name;
             closeSearch();
             selectCandidate(item, { pan: true });
@@ -1341,7 +1380,7 @@ searchInput.addEventListener("keydown", (e) => {
         const target = opts[activeSearchIndex >= 0 ? activeSearchIndex : 0];
         if (target) {
             e.preventDefault();
-            target.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+            target.click();
         }
     }
 });
@@ -1587,7 +1626,8 @@ async function initMap() {
 
     // If the initial place finished loading before the map was ready, place its pin now.
     if (Number.isFinite(state.place?.lat) && Number.isFinite(state.place?.lng)) {
-        focusPin(state.place.lat, state.place.lng, Boolean(params.get("place")));
+        const hasUrlTarget = Boolean(params.get("place") || (params.get("name") || "").trim().length >= 2);
+        focusPin(state.place.lat, state.place.lng, hasUrlTarget);
     }
 }
 
@@ -1660,14 +1700,17 @@ const savedHolidays = loadPrefs().holidays;
 state.holidays = savedHolidays === "major" || savedHolidays === "us" ? savedHolidays : "";
 $("optHolidays").value = state.holidays;
 const bootParams = new URLSearchParams(location.search);
-const initialPlaceId = bootParams.get("place") || loadPrefs().placeId;
+const urlPlaceId = bootParams.get("place");
 const initialPlaceName = (bootParams.get("name") || "").trim().slice(0, 140);
+const savedPlaceId = !urlPlaceId && initialPlaceName.length < 2 ? loadPrefs().placeId : "";
+const initialPlaceId = urlPlaceId || savedPlaceId;
 if (initialPlaceId && PLACE_ID_RE.test(initialPlaceId)) {
     // Load the saved or requested place immediately in parallel with the map instead of flashing the sample place.
-    selectCandidate({ placeId: initialPlaceId, name: initialPlaceName || "place" }, { pan: Boolean(bootParams.get("place")) })
+    selectCandidate({ placeId: initialPlaceId, name: initialPlaceName || "place" }, { pan: Boolean(urlPlaceId) })
         .then(() => { if (state.place === SAMPLE_PLACE) setPlace(SAMPLE_PLACE); });
 } else if (initialPlaceName.length >= 2) {
-    selectCandidate({ name: initialPlaceName }, { pan: true })
+    const bias = validCenter(loadPrefs().center);
+    selectCandidate({ name: initialPlaceName, lat: bias.lat, lng: bias.lng }, { pan: true })
         .then(() => { if (state.place === SAMPLE_PLACE) setPlace(SAMPLE_PLACE); });
 } else {
     setPlace(SAMPLE_PLACE);

@@ -325,15 +325,18 @@
             .replace(/\r?\n/g, "\\n");
     }
 
+    const TEXT_ENCODER = new TextEncoder();
+    const ASCII_LINE_RE = /^[\x20-\x7e]*$/;
+
     /** Fold lines at 75 octets (RFC 5545 §3.1) without splitting UTF-8 characters. */
     function foldLine(line) {
-        const enc = new TextEncoder();
-        if (enc.encode(line).length <= 75) return line;
+        if (line.length <= 75 && ASCII_LINE_RE.test(line)) return line;
+        if (TEXT_ENCODER.encode(line).length <= 75) return line;
         const out = [];
         let cur = "";
         let bytes = 0;
         for (const ch of line) {
-            const n = enc.encode(ch).length;
+            const n = TEXT_ENCODER.encode(ch).length;
             const limit = out.length === 0 ? 75 : 74; // continuation lines start with a space
             if (bytes + n > limit) {
                 out.push(cur);
@@ -437,15 +440,23 @@
         }
 
         const groups = groupWeek(opts.days);
+        const excludedKeys = new Set(holidaysList.map((h) => h.key));
         const openWeekdays = new Set();
         for (const g of groups) {
             for (const d of g.days) openWeekdays.add(d);
-            // First date on or after today that falls on one of the group's days,
-            // so DTSTART is itself an occurrence of the RRULE.
+            // First non-excluded date on or after today that falls on one of the group's days,
+            // so DTSTART is always a real open occurrence and never collides with an EXDATE.
             let offset = 0;
-            while (!g.days.includes((todayDow + offset) % 7)) offset += 1;
+            while (offset < 370) {
+                const candDow = (todayDow + offset) % 7;
+                const candYmd = icsDate(today, offset);
+                const candKey = `${candYmd.slice(0, 4)}-${candYmd.slice(4, 6)}-${candYmd.slice(6, 8)}`;
+                if (g.days.includes(candDow) && !excludedKeys.has(candKey)) break;
+                offset += 1;
+            }
             const startDate = icsLocal(today, offset * 1440);
             const base = { y: Number(startDate.slice(0, 4)), m: Number(startDate.slice(4, 6)), d: Number(startDate.slice(6, 8)) };
+            const baseMs = Date.UTC(base.y, base.m - 1, base.d);
             const byday = g.days.map((d) => BYDAY[d]).join(",");
             lines.push(
                 "BEGIN:VEVENT",
@@ -456,7 +467,7 @@
                 `RRULE:FREQ=WEEKLY;BYDAY=${byday}`,
             );
             for (const h of holidaysList) {
-                if (g.days.includes(h.dow)) {
+                if (g.days.includes(h.dow) && Date.UTC(h.y, h.m - 1, h.d) > baseMs) {
                     lines.push(`EXDATE;TZID=${timeZone}:${icsLocal(h, g.start)}`);
                 }
             }

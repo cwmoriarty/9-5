@@ -54,12 +54,19 @@ test("sample events split the column with overlapping open hours", () => {
     assert.ok(personal.every((p) => p.collides));
 });
 
-test("place-local time and open status", () => {
+test("place-local time (IANA DST + offset) and open status", () => {
     const now = placeNow(-300, new Date("2026-11-30T15:00:00Z")); // Monday 10:00 AM EST
     assert.deepEqual(now, { date: { y: 2026, m: 10, d: 30 }, minutes: 600, weekday: 1 });
+    // With utcOffsetMinutes = null, IANA timeZone accurately resolves 8:00 AM PDT (UTC-7) in July
+    const laSummer = placeNow(null, new Date("2026-07-01T15:00:00Z"), "America/Los_Angeles");
+    assert.deepEqual(laSummer, { date: { y: 2026, m: 6, d: 1 }, minutes: 480, weekday: 3 });
     assert.deepEqual(openStatus(BEVERLY, 1, 600), { open: true, closes: 1080 });
     assert.deepEqual(openStatus(BEVERLY, 0, 600), { open: false, known: true });
     assert.equal(addDays(now.date, 2).key, "2026-12-02");
+    // Extra modified holiday hours widen the visible window
+    const holWin = timeWindow(BEVERLY, [{ start: 6 * 60, end: 22 * 60 }]);
+    assert.equal(holWin.startHour, 6);
+    assert.equal(holWin.endHour, 22);
 });
 
 test("time zone guess for downloads", () => {

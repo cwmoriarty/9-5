@@ -42,7 +42,7 @@ function expandOsmDaySpec(spec) {
 function parseOsmTimeRanges(str) {
     const t = str.trim().toLowerCase();
     if (t === "off" || t === "closed") return [];
-    if (t === "open" || t === "00:00-24:00") return [{ start: 0, end: 1440 }];
+    if (t === "open" || t === "24/7" || t === "00:00-24:00") return [{ start: 0, end: 1440 }];
     const ranges = [];
     for (const seg of t.split(",")) {
         const m = RANGE_RE.exec(seg.trim());
@@ -212,6 +212,40 @@ function signMapKitToken({ teamId, keyId, privateKeyPem, origin, nowSec = Math.f
     return `${signingInput}.${base64UrlEncode(sig)}`;
 }
 
+// Published Cloudflare edge IPv4/IPv6 ranges (https://www.cloudflare.com/ips/)
+const CF_IPV4_CIDRS = [
+    ["173.245.48.0", 20], ["103.21.244.0", 22], ["103.22.200.0", 22], ["103.31.4.0", 22],
+    ["141.101.64.0", 18], ["108.162.192.0", 18], ["190.93.240.0", 20], ["188.114.96.0", 20],
+    ["197.234.240.0", 22], ["198.41.128.0", 17], ["162.158.0.0", 15], ["104.16.0.0", 13],
+    ["104.24.0.0", 14], ["172.64.0.0", 13], ["131.0.72.0", 22],
+].map(([ip, bits]) => {
+    const n = ip.split(".").reduce((acc, o) => ((acc << 8) | Number(o)) >>> 0, 0);
+    const mask = bits === 0 ? 0 : (~0 << (32 - bits)) >>> 0;
+    return [n & mask, mask];
+});
+
+const CF_IPV6_PREFIXES = [
+    "2400:cb00:", "2606:4700:", "2803:f800:", "2405:b500:", "2405:8100:", "2a06:98c0:", "2c0f:f248:",
+];
+
+function ipv4ToUint32(ip) {
+    const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(ip);
+    if (!m) return null;
+    const octets = [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])];
+    if (octets.some((o) => o > 255)) return null;
+    return octets.reduce((acc, o) => ((acc << 8) | o) >>> 0, 0);
+}
+
+function isCloudflareIp(rawIp) {
+    if (!rawIp || typeof rawIp !== "string") return false;
+    const ip = rawIp.trim().toLowerCase().replace(/^::ffff:/, "");
+    const v4 = ipv4ToUint32(ip);
+    if (v4 !== null) {
+        return CF_IPV4_CIDRS.some(([net, mask]) => (v4 & mask) === net);
+    }
+    return CF_IPV6_PREFIXES.some((prefix) => ip.startsWith(prefix));
+}
+
 module.exports = {
     parseOsmOpeningHours,
     parseOsmOpeningHoursFull,
@@ -220,4 +254,5 @@ module.exports = {
     parseHereOpeningHours,
     parseUtcOffsetString,
     signMapKitToken,
+    isCloudflareIp,
 };

@@ -26,9 +26,11 @@
     }
 
     function findNearby() {
-        const direct = document.querySelector('button[data-value="Nearby"], button[aria-label^="Nearby"]');
+        const direct = document.querySelector(
+            `button[data-value="Nearby"]:not([${MARK}="hidden"]), button[aria-label^="Nearby"]:not([${MARK}="hidden"])`,
+        );
         if (direct) return direct;
-        for (const b of document.querySelectorAll('[role="main"] button')) {
+        for (const b of document.querySelectorAll(`[role="main"] button:not([${MARK}="hidden"]):not([${MARK}="button"])`)) {
             if (b.textContent.trim() === "Nearby") return b;
         }
         return null;
@@ -86,10 +88,8 @@
 
     function ensureButton() {
         if (!isPlacePage()) return;
-        const main = document.querySelector('[role="main"]');
-        if (main?.querySelector(`[${MARK}="button"]`)) return;
         const nearby = findNearby();
-        if (!nearby || nearby.getAttribute(MARK) === "hidden") return;
+        if (!nearby) return;
         const btn = nearby.cloneNode(true);
         stripMapsHooks(btn);
         btn.setAttribute(MARK, "button");
@@ -171,7 +171,7 @@
         a.remove();
     }
 
-    function buildFile(place, timeZone) {
+    function buildFile(place, timeZone, holidays) {
         return HC.buildIcs({
             name: place.name,
             address: place.address,
@@ -179,19 +179,20 @@
             days: place.week.days,
             timeZone,
             key: place.ftid || `${place.name}|${place.address}`,
+            holidays,
         });
     }
 
-    async function resolveFeed(place) {
+    async function resolveFeed(place, holidays) {
         const base = HC.sanitizeHttpsUrl(CONFIG.backendUrl).replace(/\/+$/, "");
         if (!base) throw new Error("Invalid backend URL");
         const q = new URLSearchParams({ q: [place.name, place.address].filter(Boolean).join(", ").slice(0, 200) });
-        if (place.ftid) q.set("ftid", place.ftid);
         const res = await fetch(`${base}/hours/resolve?${q}`);
         if (!res.ok) throw new Error(`Lookup failed (HTTP ${res.status})`);
         const { placeId } = await res.json();
         if (!placeId || !PLACE_ID_RE.test(placeId)) throw new Error("Place not found");
-        const https = `${base}/hours/${encodeURIComponent(placeId)}.ics`;
+        const qs = holidays === "major" || holidays === "us" ? `?holidays=${holidays}` : "";
+        const https = `${base}/hours/${encodeURIComponent(placeId)}.ics${qs}`;
         return { https, webcal: https.replace(/^https:/, "webcal:") };
     }
 
@@ -226,8 +227,8 @@
         table { width: 100%; border-collapse: collapse; margin: 16px 0; }
         td { padding: 3px 0; vertical-align: top; }
         td:first-child { width: 7.5em; color: var(--muted); }
-        label { display: block; color: var(--muted); font-size: 12px; margin-bottom: 4px; }
-        input { box-sizing: border-box; width: 100%; font: inherit; color: var(--fg); background: transparent;
+        label { display: block; color: var(--muted); font-size: 12px; margin: 10px 0 4px; }
+        input, select { box-sizing: border-box; width: 100%; font: inherit; color: var(--fg); background: var(--bg);
             border: 1px solid var(--line); border-radius: 8px; padding: 6px 8px; }
         .actions { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 16px; }
         .actions button { font: inherit; font-weight: 500; cursor: pointer; border-radius: 999px; padding: 9px 12px;
@@ -296,16 +297,24 @@
             el("label", { for: "hourscal-tz" }, "Time zone of this place"),
             tzInput,
             el("datalist", { id: "hourscal-tz-list" }, ...zones.map((z) => el("option", { value: z }))));
+        const holidaySelect = el("select", { id: "hourscal-holidays" },
+            el("option", { value: "" }, "Regular weekly hours"),
+            el("option", { value: "major" }, "Skip 6 major US holidays"),
+            el("option", { value: "us" }, "Skip 11 US federal holidays"));
+        const holidayField = el("div", {},
+            el("label", { for: "hourscal-holidays" }, "Holidays"),
+            holidaySelect);
         const note = el("p", { class: "note" }, subscribe
-            ? "Subscribes to a feed that stays up to date with Google Maps."
-            : "Downloads an .ics file with weekly events. Apple: open the file to add it to Calendar. Google: choose the file under Import.");
+            ? "Adds weekly events marked as Free (won't block your schedule)."
+            : "Downloads an .ics file with weekly Free events. Apple: open the file to add it to Calendar. Google: choose the file under Import.");
 
         const run = async (target) => {
             note.className = "note";
+            const holidays = holidaySelect.value;
             try {
                 if (subscribe) {
                     note.textContent = "Looking up place…";
-                    const feed = await resolveFeed(place);
+                    const feed = await resolveFeed(place, holidays);
                     if (target === "apple") location.href = feed.webcal;
                     else window.open(`https://calendar.google.com/calendar/r?cid=${encodeURIComponent(feed.webcal)}`, "_blank", "noopener,noreferrer");
                     note.textContent = "Opened your calendar app.";
@@ -313,7 +322,7 @@
                 }
                 const tz = tzInput.value.trim();
                 if (!HC.isValidTimeZone(tz)) throw new Error(`Unknown time zone "${tz}"`);
-                downloadIcs(buildFile(place, tz), `${HC.slugify(place.name)}-hours.ics`);
+                downloadIcs(buildFile(place, tz, holidays), `${HC.slugify(place.name)}-hours.ics`);
                 if (target === "google") window.open(GOOGLE_IMPORT_URL, "_blank", "noopener,noreferrer");
                 note.textContent = target === "google"
                     ? "Downloaded. In the Google Calendar tab, choose the file under Import."
@@ -326,6 +335,7 @@
 
         render(dialog, place.name, place.address,
             el("table", {}, ...rows),
+            holidayField,
             tzField,
             el("div", { class: "actions" },
                 el("button", { onclick: () => run("apple") }, "Apple Calendar"),
