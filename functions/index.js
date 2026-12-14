@@ -597,8 +597,8 @@ exports.hours = onRequest(
                 const name = HC.clean(req.query.name).slice(0, 140);
                 const address = HC.clean(req.query.address).slice(0, 200);
                 const placeId = HC.clean(req.query.placeId).slice(0, 300);
-                const lat = req.query.lat !== undefined ? Number(req.query.lat) : NaN;
-                const lng = req.query.lng !== undefined ? Number(req.query.lng) : NaN;
+                const lat = req.query.lat !== undefined && String(req.query.lat).trim() !== "" ? Number(req.query.lat) : NaN;
+                const lng = req.query.lng !== undefined && String(req.query.lng).trim() !== "" ? Number(req.query.lng) : NaN;
                 const { nearLat, nearLng } = parseNearParam(req.query.near);
                 if (!placeId && name.length < 2) {
                     send(res, 400, "application/json", { error: "Missing name or placeId" });
@@ -622,8 +622,8 @@ exports.hours = onRequest(
                 }
                 const q = HC.clean(req.query.q).slice(0, 200);
                 const name = HC.clean(req.query.name).slice(0, 140);
-                const lat = req.query.lat !== undefined ? Number(req.query.lat) : NaN;
-                const lng = req.query.lng !== undefined ? Number(req.query.lng) : NaN;
+                const lat = req.query.lat !== undefined && String(req.query.lat).trim() !== "" ? Number(req.query.lat) : NaN;
+                const lng = req.query.lng !== undefined && String(req.query.lng).trim() !== "" ? Number(req.query.lng) : NaN;
                 if (q.length < 2) {
                     send(res, 400, "application/json", { error: "Invalid q" });
                     return;

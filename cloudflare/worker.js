@@ -45,6 +45,12 @@ function applyApiCors(request, headers, isPublicIcs) {
 const OSM_ICS_PATH_RE = /^\/hours\/osm-(?:node|way|relation)-\d{1,18}\.ics$/;
 const SAFE_TZ_RE = /^[A-Za-z0-9_+-]+(?:\/[A-Za-z0-9_+-]+)*$/;
 
+function parseCoord(raw) {
+    if (raw === null || raw === undefined) return NaN;
+    const s = String(raw).trim();
+    return s ? Number(s) : NaN;
+}
+
 function canonicalizeQuery(path, searchParams, isIcs) {
     const out = new URLSearchParams();
     if (isIcs) {
@@ -61,8 +67,8 @@ function canonicalizeQuery(path, searchParams, isIcs) {
         } else {
             const name = (searchParams.get("name") || "").trim().toLowerCase().slice(0, 140);
             const address = (searchParams.get("address") || "").trim().toLowerCase().slice(0, 200);
-            const lat = Number(searchParams.get("lat"));
-            const lng = Number(searchParams.get("lng"));
+            const lat = parseCoord(searchParams.get("lat"));
+            const lng = parseCoord(searchParams.get("lng"));
             if (name) out.set("name", name);
             if (address) out.set("address", address);
             if (Number.isFinite(lat) && Number.isFinite(lng) && Math.abs(lat) <= 90 && Math.abs(lng) <= 180) {
@@ -82,8 +88,8 @@ function canonicalizeQuery(path, searchParams, isIcs) {
     } else if (path === "/hours/resolve") {
         const q = (searchParams.get("q") || "").trim().toLowerCase().slice(0, 200);
         const name = (searchParams.get("name") || "").trim().toLowerCase().slice(0, 140);
-        const lat = Number(searchParams.get("lat"));
-        const lng = Number(searchParams.get("lng"));
+        const lat = parseCoord(searchParams.get("lat"));
+        const lng = parseCoord(searchParams.get("lng"));
         if (q) out.set("q", q);
         if (name) out.set("name", name);
         if (Number.isFinite(lat) && Number.isFinite(lng) && Math.abs(lat) <= 90 && Math.abs(lng) <= 180) {
@@ -213,7 +219,7 @@ export default {
 
             const canonicalSearch = canonicalizeQuery(path, url.searchParams, isIcs);
             // Hash canonical path+query so KV keys stay fixed-length (67 bytes) and never hit KV's 512-byte key cap.
-            const kvKey = "v6:" + await sha256Hex(path + canonicalSearch);
+            const kvKey = "v7:" + await sha256Hex(path + canonicalSearch);
             const cacheKey = new Request("https://cache.9-5.internal/" + kvKey, { method: "GET" });
             const edgeCache = caches.default;
             const isHead = request.method === "HEAD";
