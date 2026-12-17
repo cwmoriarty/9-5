@@ -770,6 +770,8 @@ let mapMode = "osm"; // "apple", "google", or "osm"
 let amap = null;
 let amarker = null;
 let asearch = null;
+let lastAppleSelectAt = 0;
+let appleTapTimer = null;
 let gmap = null;
 let gmarker = null;
 let GMarkerClass = null;
@@ -818,12 +820,50 @@ function getMapViewbox() {
     return null;
 }
 
+function makeApplePinEl() {
+    const svgNS = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(svgNS, "svg");
+    svg.setAttribute("viewBox", "0 0 24 30");
+    svg.setAttribute("class", "apple-pin");
+    svg.setAttribute("aria-hidden", "true");
+    const path = document.createElementNS(svgNS, "path");
+    path.setAttribute("d", "M12 1C6.5 1 2 5.4 2 10.9c0 7.2 10 17.8 10 17.8s10-10.6 10-17.8C22 5.4 17.5 1 12 1z");
+    path.setAttribute("fill", "#2d6a4f");
+    path.setAttribute("stroke", "#ffffff");
+    path.setAttribute("stroke-width", "1.75");
+    const dot = document.createElementNS(svgNS, "circle");
+    dot.setAttribute("cx", "12");
+    dot.setAttribute("cy", "11");
+    dot.setAttribute("r", "3.5");
+    dot.setAttribute("fill", "#ffffff");
+    svg.append(path, dot);
+    return svg;
+}
+
 function focusPin(lat, lng, pan = true) {
     if (!Number.isFinite(lat) || !Number.isFinite(lng)) return;
     if (mapMode === "apple" && amap && globalThis.mapkit) {
         const coord = new mapkit.Coordinate(lat, lng);
         if (amarker) amap.removeAnnotation(amarker);
-        amarker = new mapkit.MarkerAnnotation(coord, { color: "#2d6a4f" });
+        // Use a non-interactive, collision-free Annotation so our pin never blocks clicks
+        // on nearby businesses or hides Apple's built-in POI icons.
+        if (typeof mapkit.Annotation === "function") {
+            amarker = new mapkit.Annotation(coord, makeApplePinEl, {
+                anchorOffset: new DOMPoint(0, -14),
+                enabled: false,
+                calloutEnabled: false,
+                collisionMode: mapkit.Annotation.CollisionMode?.None,
+                displayPriority: 1,
+            });
+        } else {
+            amarker = new mapkit.MarkerAnnotation(coord, {
+                color: "#2d6a4f",
+                enabled: false,
+                calloutEnabled: false,
+                collisionMode: mapkit.Annotation.CollisionMode?.None,
+                displayPriority: 1,
+            });
+        }
         amap.addAnnotation(amarker);
         if (pan) amap.setCenterAnimated(coord, true);
         return;
@@ -918,7 +958,7 @@ async function selectCandidate(item, { pan = true } = {}) {
         try {
             let p = await fetchBackendPlace({ placeId: item.placeId, name: item.name, lat: item.lat, lng: item.lng });
             if (stale()) return;
-            if (!p && CONFIG.mapsApiKey && !item.placeId.includes(":") && !item.placeId.startsWith("osm-")) {
+            if (!p && !CONFIG.backendUrl && CONFIG.mapsApiKey && !item.placeId.includes(":") && !item.placeId.startsWith("osm-")) {
                 p = await fetchGooglePlaceById(item.placeId);
                 if (stale()) return;
             }
@@ -985,7 +1025,7 @@ async function selectCandidate(item, { pan = true } = {}) {
         console.warn("Backend waterfall lookup error:", err);
     }
 
-    if (CONFIG.mapsApiKey) {
+    if (!CONFIG.backendUrl && CONFIG.mapsApiKey) {
         try {
             const query = [item.name, item.address].filter(Boolean).join(", ");
             const googlePlace = await fetchGoogleFallback(query, item.lat ?? item.nearLat, item.lng ?? item.nearLng);
@@ -1281,6 +1321,86 @@ function renderSearchOptions(items) {
     }
     searchResults.hidden = false;
     searchInput.setAttribute("aria-expanded", "true");
+}
+
+function searchAppleNearbyPois(lat, lng, maxDistMeters) {
+    return new Promise((resolve) => {
+        if (!globalThis.mapkit?.PointsOfInterestSearch) {
+            resolve([]);
+            return;
+        }
+        let settled = false;
+        const finish = (items) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            resolve(items);
+        };
+        const timer = setTimeout(() => finish([]), 3000);
+        try {
+            const spanDeg = Math.max(0.0012, Math.min(0.005, (maxDistMeters * 2.5) / 111000));
+            const region = new mapkit.CoordinateRegion(
+                new mapkit.Coordinate(lat, lng),
+                new mapkit.CoordinateSpan(spanDeg, spanDeg),
+            );
+            const poiSearch = new mapkit.PointsOfInterestSearch({ region });
+            poiSearch.search((err, data) => {
+                if (err || !data?.places) {
+                    finish([]);
+                    return;
+                }
+                const list = data.places
+                    .map((p) => {
+                        const pLat = p.coordinate?.latitude;
+                        const pLng = p.coordinate?.longitude;
+                        if (!p.name || !Number.isFinite(pLat) || !Number.isFinite(pLng)) return null;
+                        return {
+                            name: p.name,
+                            address: p.formattedAddress || "",
+                            lat: pLat,
+                            lng: pLng,
+                            dist: distanceMeters(lat, lng, pLat, pLng),
+                        };
+                    })
+                    .filter((p) => p && p.dist <= maxDistMeters)
+                    .sort((a, b) => a.dist - b.dist);
+                finish(list);
+            });
+        } catch {
+            finish([]);
+        }
+    });
+}
+
+/** Fallback when tapping slightly off an Apple POI icon (e.g. on a label or building). */
+async function selectAtApplePoint(lat, lng) {
+    const reqId = ++clickLookupId;
+    const spanMeters = (amap?.region?.span?.latitudeDelta || 0.012) * 111000;
+    const maxDist = Math.max(45, Math.min(200, spanMeters * 0.075));
+    setMapStatus("Finding place…");
+
+    let candidates = await searchAppleNearbyPois(lat, lng, maxDist);
+    if (reqId !== clickLookupId) return;
+
+    if (candidates.length === 0) {
+        const aroundQuery = `[out:json][timeout:3];nwr(around:${Math.round(maxDist)},${lat.toFixed(6)},${lng.toFixed(6)})["name"]${POI_TAG_FILTER};out tags center 6;`;
+        try {
+            const data = await fetchOverpass(aroundQuery, null, 2000);
+            if (reqId !== clickLookupId) return;
+            candidates = (data.elements || [])
+                .map(elementToOsmItem)
+                .filter((it) => it.name && Number.isFinite(it.lat) && Number.isFinite(it.lng))
+                .map((it) => ({ ...it, dist: distanceMeters(lat, lng, it.lat, it.lng) }))
+                .sort((a, b) => a.dist - b.dist);
+        } catch { /* ignore */ }
+    }
+
+    if (reqId !== clickLookupId) return;
+    if (candidates.length === 0) {
+        setMapStatus("No business found right there — click a place icon or search above");
+        return;
+    }
+    selectCandidate(candidates[0], { pan: false });
 }
 
 function searchAppleCandidates(query, signal) {
@@ -1631,18 +1751,41 @@ async function initAppleMap(initialToken) {
     amap.addEventListener("select", (e) => {
         const ann = e.annotation;
         if (!ann || ann === amarker) return;
-        const name = ann.title || "";
+        lastAppleSelectAt = Date.now();
+        clearTimeout(appleTapTimer);
+        // Clear Apple's selection right away so clicking the same or next POI is never eaten by a deselect.
+        setTimeout(() => {
+            if (amap && amap.selectedAnnotation === ann) amap.selectedAnnotation = null;
+        }, 40);
         const lat = ann.coordinate?.latitude;
         const lng = ann.coordinate?.longitude;
-        if (!name || !Number.isFinite(lat) || !Number.isFinite(lng)) return;
-        // Clear Apple's selection so the same icon can be clicked again; we draw our own pin.
-        setTimeout(() => {
-            if (amap.selectedAnnotation === ann) amap.selectedAnnotation = null;
-        }, 0);
+        if (!Number.isFinite(lat) || !Number.isFinite(lng)) return;
+        const name = (ann.title || ann.place?.name || "").trim();
+        if (!name) {
+            selectAtApplePoint(lat, lng);
+            return;
+        }
         // Apple MapFeatureAnnotation.subtitle is usually a category ("Bakery"), not a street address.
         const rawSub = (ann.subtitle || "").trim();
         const address = /\d/.test(rawSub) || rawSub.includes(",") ? rawSub : "";
+        clickLookupId += 1; // cancel any earlier single-tap lookup
         selectCandidate({ name, address, lat, lng }, { pan: false });
+    });
+
+    amap.addEventListener("single-tap", (e) => {
+        if (!e?.pointOnPage || typeof amap.convertPointOnPageToCoordinate !== "function") return;
+        const pt = e.pointOnPage;
+        clearTimeout(appleTapTimer);
+        // Wait briefly so native POI "select" wins when the user clicked directly on a POI icon.
+        appleTapTimer = setTimeout(() => {
+            if (Date.now() - lastAppleSelectAt < 250) return;
+            try {
+                const coord = amap.convertPointOnPageToCoordinate(pt);
+                if (coord && Number.isFinite(coord.latitude) && Number.isFinite(coord.longitude)) {
+                    selectAtApplePoint(coord.latitude, coord.longitude);
+                }
+            } catch { /* ignore */ }
+        }, 120);
     });
 
     amap.addEventListener("region-change-end", () => {

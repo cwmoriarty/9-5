@@ -108,6 +108,14 @@
   background: var(--toolbar);
 }
 
+.apple-pin {
+  pointer-events: none;
+  display: block;
+  width: 24px;
+  height: 30px;
+  filter: drop-shadow(0 2px 4px rgba(0, 0, 0, 0.35));
+}
+
 #map.leaflet-container {
   cursor: pointer;
 }
