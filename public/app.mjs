@@ -824,8 +824,12 @@ function makeApplePinEl() {
     const svgNS = "http://www.w3.org/2000/svg";
     const svg = document.createElementNS(svgNS, "svg");
     svg.setAttribute("viewBox", "0 0 24 30");
+    svg.setAttribute("width", "24");
+    svg.setAttribute("height", "30");
     svg.setAttribute("class", "apple-pin");
     svg.setAttribute("aria-hidden", "true");
+    svg.style.pointerEvents = "none";
+    svg.style.display = "block";
     const path = document.createElementNS(svgNS, "path");
     path.setAttribute("d", "M12 1C6.5 1 2 5.4 2 10.9c0 7.2 10 17.8 10 17.8s10-10.6 10-17.8C22 5.4 17.5 1 12 1z");
     path.setAttribute("fill", "#2d6a4f");
@@ -849,7 +853,8 @@ function focusPin(lat, lng, pan = true) {
         // on nearby businesses or hides Apple's built-in POI icons.
         if (typeof mapkit.Annotation === "function") {
             amarker = new mapkit.Annotation(coord, makeApplePinEl, {
-                anchorOffset: new DOMPoint(0, -14),
+                size: { width: 24, height: 30 },
+                anchorOffset: new DOMPoint(0, -15),
                 enabled: false,
                 calloutEnabled: false,
                 collisionMode: mapkit.Annotation.CollisionMode?.None,
