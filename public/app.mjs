@@ -1779,19 +1779,24 @@ async function initAppleMap(initialToken) {
 
     amap.addEventListener("single-tap", (e) => {
         if (!e?.pointOnPage || typeof amap.convertPointOnPageToCoordinate !== "function") return;
-        const pt = e.pointOnPage;
+        let coord;
+        try {
+            coord = amap.convertPointOnPageToCoordinate(e.pointOnPage);
+        } catch {
+            return;
+        }
+        if (!coord || !Number.isFinite(coord.latitude) || !Number.isFinite(coord.longitude)) return;
+        const { latitude, longitude } = coord;
         clearTimeout(appleTapTimer);
         // Wait briefly so native POI "select" wins when the user clicked directly on a POI icon.
         appleTapTimer = setTimeout(() => {
             if (Date.now() - lastAppleSelectAt < 250) return;
-            try {
-                const coord = amap.convertPointOnPageToCoordinate(pt);
-                if (coord && Number.isFinite(coord.latitude) && Number.isFinite(coord.longitude)) {
-                    selectAtApplePoint(coord.latitude, coord.longitude);
-                }
-            } catch { /* ignore */ }
+            selectAtApplePoint(latitude, longitude);
         }, 120);
     });
+
+    amap.addEventListener("double-tap", () => clearTimeout(appleTapTimer));
+    amap.addEventListener("region-change-start", () => clearTimeout(appleTapTimer));
 
     amap.addEventListener("region-change-end", () => {
         const c = amap.center;

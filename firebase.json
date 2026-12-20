@@ -25,6 +25,10 @@
         ]
       },
       {
+        "source": "/",
+        "headers": [{ "key": "Cache-Control", "value": "no-cache" }]
+      },
+      {
         "source": "**/*.@(html)",
         "headers": [{ "key": "Cache-Control", "value": "no-cache" }]
       },
@@ -35,6 +39,10 @@
       {
         "source": "**/*.@(js|mjs|css)",
         "headers": [{ "key": "Cache-Control", "value": "public, max-age=300, stale-while-revalidate=86400" }]
+      },
+      {
+        "source": "**/*.@(svg|png|ico)",
+        "headers": [{ "key": "Cache-Control", "value": "public, max-age=604800, stale-while-revalidate=2592000" }]
       }
     ],
     "rewrites": [

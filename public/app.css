@@ -1,5 +1,17 @@
 /* Layout for the hours site. Calendar styles come from sunblock.css (copied from sunblock.app). */
 
+:root {
+  --apple-blue-light: #2d6a4f;
+  --apple-blue-dark: #74c69d;
+  --accent-soft: rgba(45, 106, 79, 0.11);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --accent-soft: rgba(116, 198, 157, 0.14);
+  }
+}
+
 .split {
   flex: 1;
   display: grid;

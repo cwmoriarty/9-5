@@ -1,129 +1,79 @@
 # 9–5 (`9-5.app`)
 
-Live demo: **https://9-5.app** · Dev preview: **https://cwmoriarty.com/9-5/**
+Live: **https://9-5.app** · Dev preview: **https://cwmoriarty.com/9-5/** · Privacy: **https://cwmoriarty.com/privacy/**
 
-A web app and Chrome/Firefox extension that adds opening hours for any place to **Apple Calendar** or **Google Calendar** as repeating weekly events marked *Free* (`TRANSP:TRANSPARENT`).
+A web app and Chrome/Firefox extension that adds opening hours for any place to **Apple Calendar** (`webcal://`) or **Google Calendar** as weekly recurring events marked **Free** (`TRANSP:TRANSPARENT`).
 
-## How it works today (file mode)
+## Features
 
-- Reads the weekly hours from the place panel. It uses the hours `aria-label` first and falls back to the hours table. If the hours are collapsed, it expands them.
-- Groups days that share the same hours into one weekly recurring event. Beverly Bootstraps gives two events: Mon–Fri 9:30 AM–6 PM and Sat 10 AM–5 PM.
-- Events are marked *free* (`TRANSP:TRANSPARENT`) so they don't block your schedule.
-- **Apple Calendar**: downloads `<place>-hours.ics`. Open it to import.
-- **Google Calendar**: downloads the same file and opens Google Calendar's Import page.
-- Time zone defaults to your browser's zone. You can change it in the dialog if the place is somewhere else.
+- **Interactive map & search**: Apple MapKit JS on the right (top on mobile) with automatic Leaflet + OpenStreetMap fallback (`?map=osm`) and optional Google Maps (`?map=google`). Click any business icon, tap a map label, or search.
+- **Shrinkable map**: Collapse the desktop map to a bottom-right corner pane, or collapse the mobile map into a compact search bar.
+- **Live 7-day calendar preview**: Shows open hours in the place's local time zone, optional sample user events, and an event inspector.
+- **Holiday handling**: Supports OpenStreetMap `PH` holiday rules plus an optional US holiday selector (`Skip 6 major US holidays` or `Skip 11 US federal holidays`) using RFC 5545 `EXDATE` exclusions and Free holiday banners.
+- **Shareable URLs**: Selecting a place updates the URL with `?name=<place>&place=<id>`.
+- **Browser extension**: Replaces the "Nearby" button on Google Maps place pages with **"Add hours to calendar"**.
 
-## Subscribe mode (needs the Firebase backend)
-
-Set `backendUrl` in [extension/src/config.js](extension/src/config.js). The buttons then subscribe instead of downloading:
-
-- Apple: `webcal://<host>/hours/<placeId>.ics`
-- Google: `https://calendar.google.com/calendar/r?cid=webcal://<host>/hours/<placeId>.ics`
-
-The feed is rebuilt from the Places API, so calendars pick up hour changes on their next refresh.
-
-## Layout
+## Architecture
 
 ```
-extension/            MV3 extension, one manifest for both browsers
-  src/content.js      button injection, scraping, dialog
-  src/hourscal.js     copy of functions/hourscal.js (npm run sync)
-  src/config.js       backendUrl setting
-functions/            Firebase Cloud Functions (Node 22)
-  hourscal.js         shared parser + .ics builder (canonical copy)
-  index.js            /hours/resolve and /hours/<placeId>.ics
-  cache.js            in-memory TTL cache
-firebase.json         Hosting rewrite /hours/** -> hours function
-scripts/build.mjs     builds dist/chrome and dist/firefox zips
+public/               Static site (Firebase Hosting + GitHub Pages dev preview)
+  index.html          Calendar UI, Holidays selector, map pane, event inspector
+  app.mjs             MapKit JS / Leaflet / Google map, search, calendar rendering
+  preview.mjs         Pure calendar layout and DST-aware time zone helpers
+  osm-hours.mjs       OSM opening_hours parser (including PH clauses)
+  hourscal.js         Synced copy of functions/hourscal.js (npm run sync)
+  app.css             Split/mobile layout on top of sunblock.css
+cloudflare/
+  worker.js           Edge proxy for 9-5.app (Edge Cache + 30-day KV HOURS_KV)
+  wrangler.jsonc      Wrangler deploy config for worker nine-to-five
+functions/            Firebase Cloud Functions v2 (Node 22, us-central1)
+  hourscal.js         Canonical hours parser, US holiday calculator, and .ics builder
+  providers.js        OSM/HERE parsers, MapKit ES256 JWT signer, Cloudflare IP check
+  index.js            /hours/mapkit-token, /hours/place, /hours/resolve, /hours/<id>.ics
+  cache.js            In-memory TTL cache, in-flight dedupe, rate limiter, daily budgets
+extension/            Chrome & Firefox MV3 extension
+  manifest.json       Matches www.google.com/maps/* and maps.google.com/*
+  src/content.js      Replaces "Nearby" with "Add hours to calendar" dialog
+  src/config.js       Points to https://9-5.app (leave empty for local .ics download)
+scripts/
+  write-config.mjs    Generates public/config.js from env vars or .env
+  build.mjs           Builds dist/9-5-{chrome,firefox}-<version>.zip
 ```
 
-## Website (`public/`)
+### Hours Lookup Waterfall & Caching
 
-A single page with an OpenStreetMap map (Leaflet) on the left and a 7-day sunblock.app-style calendar preview on the right. Click a nearby place on the map (or search via Nominatim) and the calendar shows its weekly hours next to a sample schedule.
-
-- **OSM first (free)**: uses OpenStreetMap tiles, Overpass nearby POIs, and Nominatim search. Places with a valid `opening_hours` tag load directly from OSM with zero Google API calls.
-- **Google Places fallback**: if an OSM place has no hours (or unparseable/seasonal hours), or you pick "Search Google Places" in the search box, it calls Places API (New) REST directly (no Maps JavaScript API loads). Results are cached in `sessionStorage`.
-- Works even with no API key (OSM-only mode).
-
-- `index.html`, `app.mjs`: page, Leaflet map, Overpass/Nominatim, Google Places fallback
-- `osm-hours.mjs`: OSM `opening_hours` parser (tested in Node)
-- `preview.mjs`: calendar layout math (tested in Node)
-- `app.css`: two-column layout and 7-day calendar styles (on top of `sunblock.css`)
-- `config.js`: generated, not in git (see below)
-
-### The API key
-
-A browser can't show a Google map without receiving the key, so it's visible to anyone who opens the page. Google's answer is to restrict the key, not hide it. What this repo does:
-
-1. **Keeps the key out of git.** `public/config.js` is generated at deploy time by `scripts/write-config.mjs` from `MAPS_API_KEY` (a GitHub secret, or `.env` locally). Both files are in `.gitignore`.
-2. **Restricts the key** (do this in Google Cloud Console → Credentials):
-   - Application restriction: HTTP referrers, for example `https://cwmoriarty.github.io/*`, `https://<project>.web.app/*`, `http://127.0.0.1:8791/*`
-   - API restriction: Maps JavaScript API and Places API (New) only
-   - Optional: daily quota caps on both APIs
-3. **Keeps the server key separate.** The feed function uses `PLACES_API_KEY`, a Firebase secret that never reaches the browser.
-
-### Run locally
-
-```sh
-echo 'MAPS_API_KEY=your-browser-key' > .env
-npm run serve        # http://127.0.0.1:8791
-```
-
-### Host on GitHub Pages
-
-Add repository secret `MAPS_API_KEY` (and optionally `MAPS_MAP_ID`, plus variable `HOURS_BACKEND_URL`), then set Pages → Source to "GitHub Actions". [.github/workflows/pages.yml](.github/workflows/pages.yml) runs the tests, writes `config.js`, and deploys `public/`.
-
-### Host on Firebase
-
-`firebase deploy` runs `write-config.mjs` as a Hosting predeploy step, using `MAPS_API_KEY` from your shell or `.env`. Hosting serves the page and the `/hours/**` feed from the same domain.
+1. **Cloudflare Edge + Workers KV (`HOURS_KV`)**: Canonicalizes and SHA-256 hashes cache keys. Caches `/hours/place` and `/hours/resolve` for 30 days (1 day when no hours are listed), `/hours/<id>.ics` for 7 days, and `/hours/mapkit-token` at the edge for 25 minutes.
+2. **Tier 1 — OpenStreetMap (Overpass)**: Free. Races two public mirrors with a 2.2s timeout.
+3. **Tier 2 — HERE Places API**: 30k free requests/month, \$0.88/1k after, capped by per-instance `DailyBudget`.
+4. **Tier 3 — Google Places API (New)**: Capped at 30 lookups/day to stay within the free tier.
 
 ## Develop
 
 ```sh
-npm test         # syncs hourscal.js, runs node:test suite
-npm run build    # dist/maps-hours-calendar-{chrome,firefox}-<version>.zip
+npm test         # syncs hourscal.js and runs node:test suite (32 tests)
+npm run build    # builds dist/9-5-{chrome,firefox}-<version>.zip
+npm run serve    # serves public/ at http://127.0.0.1:8791
 ```
 
-Fake place page for checking the button and dialog without loading the extension: run `python3 -m http.server 8791` from the repo root, then open http://127.0.0.1:8791/test/fixture/maps/place/.
-
-Load unpacked:
-
-- **Chrome**: `chrome://extensions` → Developer mode → Load unpacked → `dist/chrome` (or `extension/`).
-- **Firefox**: `about:debugging#/runtime/this-firefox` → Load Temporary Add-on → `dist/firefox/manifest.json`. On first use, allow the extension to run on google.com if Firefox asks.
-
-## Backend
-
-Follows the same pattern as the sunblock functions (in-memory cache, Hosting rewrite, plain `.ics` output with `TZID` and `REFRESH-INTERVAL`).
-
-| Endpoint | Places API call | Billing |
-| --- | --- | --- |
-| `GET /hours/resolve?q=<name, address>` | Text Search (New), field mask `places.id` | Text Search Essentials (IDs Only), no charge |
-| `GET /hours/<placeId>.ics` | Place Details (New) with `regularOpeningHours,timeZone,...` | Place Details Enterprise SKU |
-
-Why resolve is needed: Maps URLs carry a feature ID (`!1s0x…:0x…`), not a Place ID (`ChIJ…`). The extension sends the name and address, and the backend finds the Place ID once.
-
-Setup:
+### Deploy
 
 ```sh
-firebase use --add                              # pick or create a project (Blaze plan required)
-firebase functions:secrets:set PLACES_API_KEY   # key restricted to Places API (New)
-cd functions && npm install && cd ..
-firebase deploy --only functions,hosting
+# Firebase Functions & Hosting
+npx firebase-tools deploy --only functions,hosting --force
+
+# Cloudflare Edge Worker (nine-to-five)
+npx wrangler deploy --config cloudflare/wrangler.jsonc
 ```
 
-Caching: the function caches details for 24 hours in memory, and responses send `s-maxage=86400` so Firebase Hosting's CDN serves repeat requests. Calendar apps poll feeds every few hours, so the CDN absorbs most requests.
+Pushes to `main` also deploy the dev preview to GitHub Pages via [.github/workflows/pages.yml](.github/workflows/pages.yml).
 
-### Planned improvements
+### Load Extension Unpacked
 
-- Firestore cache for Place Details, shared across instances, to cut Places API cost further.
-- Use `currentOpeningHours.specialDays` to add holiday closures as exceptions.
-- Options page for `backendUrl` instead of editing `config.js`.
-- Support other Google domains (`google.co.uk/maps`, etc.) and non-English Maps.
+- **Chrome**: `chrome://extensions` → Developer mode → Load unpacked → `dist/chrome` (or `extension/`).
+- **Firefox**: `about:debugging#/runtime/this-firefox` → Load Temporary Add-on → `dist/firefox/manifest.json`.
 
 ## Limitations
 
-- English Maps UI only. The button lookup and hours parser expect English day names and "Nearby".
-- Google Maps markup changes often. The script uses `data-value`, `aria-label`, and text matches rather than generated class names, but it can still break.
-- Hours scraped during a holiday week may reflect holiday hours.
-- Files use `TZID` with an IANA zone name and no `VTIMEZONE` block. Apple Calendar and Google Calendar both accept this.
-- Imported files don't update. Re-import, or use subscribe mode.
+- The Google Maps extension expects English day names and the English "Nearby" button label.
+- Holiday presets cover US federal holidays (plus OpenStreetMap `PH` rules when present).
+- Generated `.ics` feeds use `TZID` with IANA zone names (and trailing `Z` for UTC) without embedded `VTIMEZONE` blocks; Apple Calendar and Google Calendar both accept this.
