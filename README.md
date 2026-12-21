@@ -20,7 +20,7 @@ public/               Static site (Firebase Hosting + GitHub Pages dev preview)
   index.html          Calendar UI, Holidays selector, map pane, event inspector
   app.mjs             MapKit JS / Leaflet / Google map, search, calendar rendering
   preview.mjs         Pure calendar layout and DST-aware time zone helpers
-  osm-hours.mjs       OSM opening_hours parser (including PH clauses)
+  osm-hours.mjs       ES-module re-export of hourscal.js OSM opening_hours parser
   hourscal.js         Synced copy of functions/hourscal.js (npm run sync)
   app.css             Split/mobile layout on top of sunblock.css
 cloudflare/
@@ -50,7 +50,7 @@ scripts/
 ## Develop
 
 ```sh
-npm test         # syncs hourscal.js and runs node:test suite (32 tests)
+npm test         # syncs hourscal.js and runs node:test suite
 npm run build    # builds dist/9-5-{chrome,firefox}-<version>.zip
 npm run serve    # serves public/ at http://127.0.0.1:8791
 ```

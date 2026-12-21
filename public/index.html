@@ -19,8 +19,8 @@
   <link rel="stylesheet" href="./sunblock.css">
   <link rel="stylesheet" href="./app.css">
   <!-- config.js is generated at deploy time (scripts/write-config.mjs) and is not in git. -->
-  <script src="./config.js"></script>
-  <script src="./hourscal.js"></script>
+  <script defer src="./config.js"></script>
+  <script defer src="./hourscal.js"></script>
 </head>
 
 <body>
@@ -119,8 +119,8 @@
       </section>
 
       <div class="subscribe-buttons">
-        <a id="appleCalBtn" class="btn-apple" href="">Add to Apple Calendar</a>
-        <a id="googleCalBtn" class="btn-google" href="" target="_blank" rel="noopener">Add to Google Calendar</a>
+        <a id="appleCalBtn" class="btn-apple" href="" aria-describedby="feedHint">Add to Apple Calendar</a>
+        <a id="googleCalBtn" class="btn-google" href="" target="_blank" rel="noopener" aria-describedby="feedHint">Add to Google Calendar</a>
       </div>
 
       <div class="secondary-links">
@@ -140,7 +140,7 @@
 
     <section class="map-pane" aria-label="Map">
       <div class="map-search">
-        <div class="map-search-box">
+        <search class="map-search-box">
           <label for="placeSearchInput" class="visually-hidden">Search for a place</label>
           <input
             type="search"
@@ -155,7 +155,7 @@
             aria-controls="placeSearchResults"
           >
           <ul id="placeSearchResults" class="search-results" role="listbox" aria-label="Matching places" hidden></ul>
-        </div>
+        </search>
         <button type="button" id="locateBtn" class="locate-btn" aria-label="Center map on my location">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M20 10c0 4.993-5.539 10.193-7.399 11.799a1 1 0 0 1-1.202 0C9.539 20.193 4 14.993 4 10a8 8 0 0 1 16 0"/>

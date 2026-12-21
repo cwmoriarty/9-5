@@ -29,6 +29,14 @@ test("parses 24/7, split shifts, overnight, and wrap-around day ranges", () => {
     assert.deepEqual(split.days[6], [{ start: 1080, end: 1560 }]);
     assert.deepEqual(split.days[0], [{ start: 1080, end: 1560 }]);
     assert.deepEqual(split.days[1], [{ start: 1080, end: 1560 }]);
+
+    const commaClauses = parseOsmHours("Mo-Th 08:00-14:00, Fr-Su 08:00-15:00, PH off");
+    assert.ok(commaClauses);
+    assert.deepEqual(commaClauses.days[1], [{ start: 480, end: 840 }]);
+    assert.deepEqual(commaClauses.days[4], [{ start: 480, end: 840 }]);
+    assert.deepEqual(commaClauses.days[5], [{ start: 480, end: 900 }]);
+    assert.deepEqual(commaClauses.days[0], [{ start: 480, end: 900 }]);
+    assert.deepEqual(commaClauses.publicHoliday, []);
 });
 
 test("returns null for unparseable or seasonal OSM rules so caller falls back", () => {

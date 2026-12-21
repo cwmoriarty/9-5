@@ -54,26 +54,6 @@
   --ev-amber-bg-dark: rgba(255, 159, 10, 0.22);
   --ev-amber-text-light: #7a4100;
   --ev-amber-text-dark: #ffd699;
-  --ev-sky-bg-light: rgba(14, 165, 233, 0.14);
-  --ev-sky-bg-dark: rgba(56, 189, 248, 0.22);
-  --ev-sky-text-light: #07517a;
-  --ev-sky-text-dark: #bae6fd;
-  --ev-now-bg-light: rgba(88, 86, 214, 0.13);
-  --ev-now-bg-dark: rgba(94, 92, 230, 0.24);
-  --ev-now-text-light: #363487;
-  --ev-now-text-dark: #cbcaff;
-  --ev-rain-bg-light: rgba(0, 113, 164, 0.15);
-  --ev-rain-bg-dark: rgba(50, 173, 230, 0.24);
-  --ev-rain-text-light: #004e73;
-  --ev-rain-text-dark: #b3e5fc;
-  --ev-teal-bg-light: rgba(13, 148, 136, 0.14);
-  --ev-teal-bg-dark: rgba(45, 212, 191, 0.2);
-  --ev-teal-text-light: #0f524c;
-  --ev-teal-text-dark: #99f6e4;
-  --ev-coral-bg-light: rgba(224, 90, 43, 0.14);
-  --ev-coral-bg-dark: rgba(251, 146, 60, 0.22);
-  --ev-coral-text-light: #7c2d12;
-  --ev-coral-text-dark: #fed7aa;
 
   /* Active semantic tokens (fallback for browsers without light-dark()) */
   --bg: var(--bg-light);
@@ -102,16 +82,6 @@
   --ev-purple-text: var(--ev-purple-text-light);
   --ev-amber-bg: var(--ev-amber-bg-light);
   --ev-amber-text: var(--ev-amber-text-light);
-  --ev-sky-bg: var(--ev-sky-bg-light);
-  --ev-sky-text: var(--ev-sky-text-light);
-  --ev-now-bg: var(--ev-now-bg-light);
-  --ev-now-text: var(--ev-now-text-light);
-  --ev-rain-bg: var(--ev-rain-bg-light);
-  --ev-rain-text: var(--ev-rain-text-light);
-  --ev-teal-bg: var(--ev-teal-bg-light);
-  --ev-teal-text: var(--ev-teal-text-light);
-  --ev-coral-bg: var(--ev-coral-bg-light);
-  --ev-coral-text: var(--ev-coral-text-light);
   --shadow-window: 0 6px 24px rgba(0, 0, 0, 0.07), 0 1px 2px rgba(0, 0, 0, 0.05);
   --shadow-popover: 0 12px 32px rgba(0, 0, 0, 0.14), 0 2px 6px rgba(0, 0, 0, 0.06);
   --ease: cubic-bezier(0.22, 1, 0.36, 1);
@@ -150,16 +120,6 @@
     --ev-purple-text: var(--ev-purple-text-dark);
     --ev-amber-bg: var(--ev-amber-bg-dark);
     --ev-amber-text: var(--ev-amber-text-dark);
-    --ev-sky-bg: var(--ev-sky-bg-dark);
-    --ev-sky-text: var(--ev-sky-text-dark);
-    --ev-now-bg: var(--ev-now-bg-dark);
-    --ev-now-text: var(--ev-now-text-dark);
-    --ev-rain-bg: var(--ev-rain-bg-dark);
-    --ev-rain-text: var(--ev-rain-text-dark);
-    --ev-teal-bg: var(--ev-teal-bg-dark);
-    --ev-teal-text: var(--ev-teal-text-dark);
-    --ev-coral-bg: var(--ev-coral-bg-dark);
-    --ev-coral-text: var(--ev-coral-text-dark);
     --shadow-window: none;
     --shadow-popover: 0 14px 36px rgba(0, 0, 0, 0.55);
   }
@@ -193,16 +153,6 @@
     --ev-purple-text: light-dark(var(--ev-purple-text-light), var(--ev-purple-text-dark));
     --ev-amber-bg: light-dark(var(--ev-amber-bg-light), var(--ev-amber-bg-dark));
     --ev-amber-text: light-dark(var(--ev-amber-text-light), var(--ev-amber-text-dark));
-    --ev-sky-bg: light-dark(var(--ev-sky-bg-light), var(--ev-sky-bg-dark));
-    --ev-sky-text: light-dark(var(--ev-sky-text-light), var(--ev-sky-text-dark));
-    --ev-now-bg: light-dark(var(--ev-now-bg-light), var(--ev-now-bg-dark));
-    --ev-now-text: light-dark(var(--ev-now-text-light), var(--ev-now-text-dark));
-    --ev-rain-bg: light-dark(var(--ev-rain-bg-light), var(--ev-rain-bg-dark));
-    --ev-rain-text: light-dark(var(--ev-rain-text-light), var(--ev-rain-text-dark));
-    --ev-teal-bg: light-dark(var(--ev-teal-bg-light), var(--ev-teal-bg-dark));
-    --ev-teal-text: light-dark(var(--ev-teal-text-light), var(--ev-teal-text-dark));
-    --ev-coral-bg: light-dark(var(--ev-coral-bg-light), var(--ev-coral-bg-dark));
-    --ev-coral-text: light-dark(var(--ev-coral-text-light), var(--ev-coral-text-dark));
   }
 }
 
@@ -359,25 +309,7 @@
     font-variant-numeric: tabular-nums;
   }
 
-  /* Inline Location / Station Search Combobox */
-  .location-search-wrap {
-    position: relative;
-    width: 100%;
-    max-width: 24rem;
-    margin: 0.625rem auto 0;
-    text-align: left;
-  }
-
-  .location-search-wrap[hidden] {
-    display: none;
-  }
-
-  .search-input-row {
-    display: flex;
-    align-items: center;
-    gap: 0.5rem;
-  }
-
+  /* Place Search Combobox */
   .search-input {
     flex: 1;
     min-width: 0;
@@ -389,22 +321,6 @@
     border-radius: 0.5rem;
     background: var(--surface);
     color: var(--text);
-  }
-
-  .search-cancel-btn {
-    font: inherit;
-    font-size: 0.875rem;
-    min-block-size: 2.5rem;
-    padding: 0.375rem 0.75rem;
-    background: var(--raised);
-    color: var(--text);
-    border: 1px solid var(--border);
-    border-radius: 0.5rem;
-    cursor: pointer;
-  }
-
-  .search-cancel-btn:hover {
-    background: var(--toolbar);
   }
 
   .search-results {
@@ -647,45 +563,6 @@
   .cal-nav-btn:disabled {
     opacity: 0.38;
     cursor: default;
-  }
-
-  /* Native radio segmented control styled via :has(:checked) */
-  .unit-segment {
-    display: inline-flex;
-    border: 1px solid var(--border);
-    border-radius: 0.375rem;
-    background: var(--raised);
-    padding: 2px;
-    margin: 0;
-    gap: 2px;
-  }
-
-  .unit-segment label {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    min-inline-size: 1.875rem;
-    min-block-size: 1.5rem;
-    font-size: 0.75rem;
-    font-weight: 500;
-    font-variant-numeric: tabular-nums;
-    padding: 0.125rem 0.5rem;
-    border-radius: 0.25rem;
-    color: var(--text-sec);
-    cursor: pointer;
-    user-select: none;
-    transition: background-color 140ms var(--ease), color 140ms var(--ease);
-  }
-
-  .unit-segment label:has(input:checked) {
-    background: var(--seg-active);
-    color: var(--text);
-    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12);
-  }
-
-  .unit-segment label:has(input:focus-visible) {
-    outline: 2px solid var(--apple-blue);
-    outline-offset: 1px;
   }
 
   .cal-sync-status {
@@ -932,48 +809,6 @@
     filter: brightness(0.95);
   }
 
-  .cal-event-sunblock[data-kind="cold"] {
-    border-inline-start-color: #0284c7;
-    background: var(--ev-sky-bg);
-    color: var(--ev-sky-text);
-  }
-
-  .cal-event-sunblock[data-kind="now"] {
-    border-inline-start-color: #5856d6;
-    background: var(--ev-now-bg);
-    color: var(--ev-now-text);
-  }
-
-  .cal-event-sunblock[data-kind="precip"] {
-    border-inline-start-color: #0071a4;
-    background: var(--ev-rain-bg);
-    color: var(--ev-rain-text);
-  }
-
-  .cal-event-sunblock[data-kind="wind"] {
-    border-inline-start-color: #0d9488;
-    background: var(--ev-teal-bg);
-    color: var(--ev-teal-text);
-  }
-
-  .cal-event-sunblock[data-kind="sun"] {
-    border-inline-start-color: #e05a2b;
-    background: var(--ev-coral-bg);
-    color: var(--ev-coral-text);
-  }
-
-  .cal-event-sunblock[data-kind="high"] {
-    border-inline-start-color: #007aff;
-    background: var(--ev-blue-bg);
-    color: var(--ev-blue-text);
-  }
-
-  .cal-event-sunblock[data-kind="low"] {
-    border-inline-start-color: #0284c7;
-    background: var(--ev-sky-bg);
-    color: var(--ev-sky-text);
-  }
-
   .event-time {
     font-size: 0.6875rem;
     font-variant-numeric: tabular-nums;
@@ -1057,47 +892,6 @@
   .free-badge {
     font-size: 0.75rem;
     color: var(--text-muted);
-  }
-
-  /* Nearby Harbor Quick Switcher (Tide page — 6px control radius, quiet raised selection) */
-  .nearby-stations {
-    display: flex;
-    align-items: center;
-    gap: 0.375rem;
-    flex-wrap: wrap;
-    margin-top: 0.5rem;
-    justify-content: center;
-  }
-
-  .nearby-label {
-    font-size: 0.75rem;
-    color: var(--text-muted);
-    margin-inline-end: 0.125rem;
-  }
-
-  .station-pill {
-    font-family: inherit;
-    font-size: 0.75rem;
-    min-block-size: 1.75rem;
-    padding: 0.25rem 0.5rem;
-    border-radius: 0.375rem;
-    border: 1px solid var(--border);
-    background: var(--surface);
-    color: var(--text-sec);
-    cursor: pointer;
-    transition: background-color 140ms var(--ease), border-color 140ms var(--ease), color 140ms var(--ease);
-  }
-
-  .station-pill:hover {
-    background: var(--raised);
-    color: var(--text);
-  }
-
-  .station-pill[aria-pressed="true"] {
-    background: var(--raised);
-    border-color: var(--control-border);
-    color: var(--text);
-    font-weight: 500;
   }
 
   /* Event Detail Inspector Popover */
@@ -1288,19 +1082,11 @@
     color: var(--text);
   }
 
-  .build-meta {
-    font-size: 0.75rem;
-    color: var(--text-muted);
-    font-variant-numeric: tabular-nums;
-    margin-top: 0.125rem;
-  }
-
   @media (prefers-reduced-motion: no-preference) {
-    .btn-apple:active,
-    .btn-google:active,
+    .btn-apple:active:not([aria-disabled="true"]),
+    .btn-google:active:not([aria-disabled="true"]),
     .copy-btn:active,
-    .cal-nav-btn:active:not(:disabled),
-    .station-pill:active {
+    .cal-nav-btn:active:not(:disabled) {
       transform: scale(0.98);
     }
   }
@@ -1325,9 +1111,7 @@
 
   @media (pointer: coarse) {
     .locate-btn,
-    .unit-segment label,
     .cal-nav-btn,
-    .station-pill,
     .inspector-close {
       min-block-size: 2.25rem;
       min-inline-size: 2.25rem;
@@ -1340,9 +1124,7 @@
     .btn-apple,
     .btn-google,
     .copy-btn,
-    .unit-segment,
     .cal-nav-group,
-    .station-pill,
     .event-inspector {
       border: 1px solid ButtonText;
     }

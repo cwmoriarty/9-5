@@ -270,6 +270,16 @@
   line-height: 1.4;
 }
 
+.subscribe-buttons a[aria-disabled="true"],
+.secondary-links a[aria-disabled="true"] {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.secondary-links a[aria-disabled="true"] {
+  text-decoration: none;
+}
+
 .inspector-loc {
   font-size: 0.8125rem;
   color: var(--text);

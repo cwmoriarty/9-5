@@ -2,7 +2,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const HC = require("../hourscal");
-const { RateLimiter, DailyBudget } = require("../cache");
+const { TtlCache, RateLimiter, DailyBudget } = require("../cache");
 
 test("sanitizeHttpsUrl rejects non-https, whitespace, CRLF, and control chars", () => {
     assert.equal(HC.sanitizeHttpsUrl("https://9-5.app/place?a=1"), "https://9-5.app/place?a=1");
@@ -35,13 +35,42 @@ test("buildIcs strips CRLF injection in url, refresh, timeZone, name, and addres
     assert.match(ics, /@9-5\.app/);
 });
 
-test("RateLimiter enforces per-window limit and resets after window", () => {
-    const rl = new RateLimiter({ windowMs: 1000, max: 2, maxKeys: 4 });
-    assert.equal(rl.allow("1.2.3.4", 100), true);
-    assert.equal(rl.allow("1.2.3.4", 200), true);
-    assert.equal(rl.allow("1.2.3.4", 300), false);
-    assert.equal(rl.allow("5.6.7.8", 300), true);
-    assert.equal(rl.allow("1.2.3.4", 1101), true);
+test("RateLimiter enforces per-window limit, resets after window, and refreshes expired keys without evicting active peers", () => {
+    const rl = new RateLimiter({ windowMs: 1000, max: 2, maxKeys: 2 });
+    assert.equal(rl.allow("1.1.1.1", 100), true);
+    // Fill second slot with an attacker hitting the rate limit at t=200
+    assert.equal(rl.allow("2.2.2.2", 200), true);
+    assert.equal(rl.allow("2.2.2.2", 250), true);
+    assert.equal(rl.allow("2.2.2.2", 300), false);
+    // At t=1150, 1.1.1.1's window expired (1100), while 2.2.2.2's window is still active (until 1200).
+    // Refreshing 1.1.1.1 (or resetting 2.2.2.2 after expiry) must NOT evict the active peer!
+    const rl2 = new RateLimiter({ windowMs: 1000, max: 1, maxKeys: 2 });
+    assert.equal(rl2.allow("active-attacker", 500), true);
+    assert.equal(rl2.allow("active-attacker", 600), false);
+    // Insert a second key whose resetAt we expire by advancing past 1500? Wait: both have same windowMs,
+    // so test updating the second key in Map when expired while first key was inserted later:
+    rl2.hits.set("expired-second", { count: 1, resetAt: 400 });
+    assert.equal(rl2.hits.size, 2);
+    assert.equal(rl2.allow("expired-second", 700), true);
+    // active-attacker must STILL be rate-limited (not evicted when expired-second refreshed in place)!
+    assert.equal(rl2.allow("active-attacker", 750), false);
+});
+
+test("TtlCache evicts least-recently-used key and updates existing keys in place", () => {
+    const cache = new TtlCache(2);
+    cache.set("a", 1, 60000);
+    cache.set("b", 2, 60000);
+    // Access "a" so "b" becomes least recently used
+    assert.equal(cache.get("a"), 1);
+    // Updating "a" at capacity must NOT evict "b"
+    cache.set("a", 10, 60000);
+    assert.equal(cache.get("b"), 2);
+    assert.equal(cache.get("a"), 10);
+    // Now "b" was accessed before "a", so inserting "c" evicts "b" and keeps "a"
+    cache.set("c", 3, 60000);
+    assert.equal(cache.get("b"), undefined);
+    assert.equal(cache.get("a"), 10);
+    assert.equal(cache.get("c"), 3);
 });
 
 test("DailyBudget caps daily calls and resets on next UTC day", () => {

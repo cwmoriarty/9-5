@@ -43,7 +43,19 @@ function applyApiCors(request, headers, isPublicIcs) {
 }
 
 const OSM_ICS_PATH_RE = /^\/hours\/osm-(?:node|way|relation)-\d{1,18}\.ics$/;
+const GOOGLE_ID_RE = /^[A-Za-z0-9_-]{10,300}$/;
+const HERE_ID_RE = /^here:[A-Za-z0-9:_-]{8,240}$/;
+const OSM_ID_RE = /^osm-(?:node|way|relation)-\d{1,18}$/;
 const SAFE_TZ_RE = /^[A-Za-z0-9_+-]+(?:\/[A-Za-z0-9_+-]+)*$/;
+
+function isValidFeedId(id) {
+    return Boolean(id) && (OSM_ID_RE.test(id) || HERE_ID_RE.test(id) || GOOGLE_ID_RE.test(id));
+}
+
+function normText(raw, maxLen, lower = true) {
+    const s = String(raw || "").normalize("NFC").trim();
+    return (lower ? s.toLowerCase() : s).slice(0, maxLen);
+}
 
 function parseCoord(raw) {
     if (raw === null || raw === undefined) return NaN;
@@ -55,18 +67,18 @@ function canonicalizeQuery(path, searchParams, isIcs) {
     const out = new URLSearchParams();
     if (isIcs) {
         if (OSM_ICS_PATH_RE.test(path)) {
-            const tz = (searchParams.get("tz") || "").trim().slice(0, 64);
+            const tz = normText(searchParams.get("tz"), 64, false);
             if (tz && SAFE_TZ_RE.test(tz)) out.set("tz", tz);
         }
-        const hol = (searchParams.get("holidays") || "").trim().toLowerCase();
+        const hol = normText(searchParams.get("holidays"), 16, true);
         if (hol === "major" || hol === "us" || hol === "none") out.set("holidays", hol);
     } else if (path === "/hours/place") {
-        const placeId = (searchParams.get("placeId") || "").trim().slice(0, 300);
+        const placeId = normText(searchParams.get("placeId"), 300, false);
         if (placeId) {
             out.set("placeId", placeId);
         } else {
-            const name = (searchParams.get("name") || "").trim().toLowerCase().slice(0, 140);
-            const address = (searchParams.get("address") || "").trim().toLowerCase().slice(0, 200);
+            const name = normText(searchParams.get("name"), 140, true);
+            const address = normText(searchParams.get("address"), 200, true);
             const lat = parseCoord(searchParams.get("lat"));
             const lng = parseCoord(searchParams.get("lng"));
             if (name) out.set("name", name);
@@ -86,8 +98,8 @@ function canonicalizeQuery(path, searchParams, isIcs) {
             }
         }
     } else if (path === "/hours/resolve") {
-        const q = (searchParams.get("q") || "").trim().toLowerCase().slice(0, 200);
-        const name = (searchParams.get("name") || "").trim().toLowerCase().slice(0, 140);
+        const q = normText(searchParams.get("q"), 200, true);
+        const name = normText(searchParams.get("name"), 140, true);
         const lat = parseCoord(searchParams.get("lat"));
         const lng = parseCoord(searchParams.get("lng"));
         if (q) out.set("q", q);
@@ -200,9 +212,25 @@ export default {
             }
 
             // Reject obviously invalid API queries at the edge before burning KV reads or Cloud Function invocations.
-            if (path === "/hours/place") {
+            if (isIcs) {
+                const m = /^\/hours\/([^/]+)\.ics$/.exec(path);
+                let rawId = "";
+                if (m) {
+                    try { rawId = decodeURIComponent(m[1]); } catch { rawId = ""; }
+                }
+                if (!isValidFeedId(rawId)) {
+                    const errH = baseHeaders("text/plain; charset=utf-8", "no-store");
+                    applyApiCors(request, errH, true);
+                    return new Response("Not Found", { status: 404, headers: errH });
+                }
+            } else if (path === "/hours/place") {
                 const pid = (url.searchParams.get("placeId") || "").trim();
                 const nm = (url.searchParams.get("name") || "").trim();
+                if (pid && !isValidFeedId(pid)) {
+                    const errH = new Headers(checkHeaders);
+                    errH.set("Cache-Control", "no-store");
+                    return new Response(JSON.stringify({ error: "Invalid placeId" }), { status: 400, headers: errH });
+                }
                 if (!pid && nm.length < 2) {
                     const errH = new Headers(checkHeaders);
                     errH.set("Cache-Control", "no-store");
@@ -219,7 +247,7 @@ export default {
 
             const canonicalSearch = canonicalizeQuery(path, url.searchParams, isIcs);
             // Hash canonical path+query so KV keys stay fixed-length (67 bytes) and never hit KV's 512-byte key cap.
-            const kvKey = "v7:" + await sha256Hex(path + canonicalSearch);
+            const kvKey = "v8:" + await sha256Hex(path + canonicalSearch);
             const cacheKey = new Request("https://cache.9-5.internal/" + kvKey, { method: "GET" });
             const edgeCache = caches.default;
             const isHead = request.method === "HEAD";

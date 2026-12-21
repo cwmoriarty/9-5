@@ -25,10 +25,14 @@
         return location.origin === "http://127.0.0.1:8791" && location.pathname.includes("/maps/place/");
     }
 
-    function findNearby() {
-        const direct = document.querySelector(
+    function findDirectNearby() {
+        return document.querySelector(
             `button[data-value="Nearby"]:not([${MARK}="hidden"]), button[aria-label^="Nearby"]:not([${MARK}="hidden"])`,
         );
+    }
+
+    function findNearby() {
+        const direct = findDirectNearby();
         if (direct) return direct;
         for (const b of document.querySelectorAll(`[role="main"] button:not([${MARK}="hidden"]):not([${MARK}="button"])`)) {
             if (b.textContent.trim() === "Nearby") return b;
@@ -88,6 +92,11 @@
 
     function ensureButton() {
         if (!isPlacePage()) return;
+        const existing = document.querySelector(`[${MARK}="button"]`);
+        const hiddenNearby = document.querySelector(`[${MARK}="hidden"]`);
+        if (existing && hiddenNearby && existing.parentElement === hiddenNearby.parentElement && !findDirectNearby()) {
+            return;
+        }
         const nearby = findNearby();
         if (!nearby) return;
         const btn = nearby.cloneNode(true);
@@ -167,13 +176,16 @@
     // ---------- Calendar actions ----------
 
     function downloadIcs(text, filename) {
+        const blob = new Blob([text], { type: "text/calendar;charset=utf-8" });
+        const url = URL.createObjectURL(blob);
         const a = document.createElement("a");
-        a.href = `data:text/calendar;charset=utf-8,${encodeURIComponent(text)}`;
+        a.href = url;
         a.download = filename;
         a.style.display = "none";
         document.body.append(a);
         a.click();
         a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 10000);
     }
 
     function buildFile(place, timeZone, holidays) {
@@ -282,12 +294,16 @@
             ...body));
     }
 
+    let openSeq = 0;
+
     async function openDialog() {
+        const seq = ++openSeq;
         const dialog = getDialog();
         render(dialog, LABEL, "Reading hours…");
         if (!dialog.open) dialog.showModal();
 
         const place = await scrapePlace();
+        if (seq !== openSeq || !dialog.open) return;
         if (!place.week) {
             render(dialog, place.name || LABEL, place.address,
                 el("p", { class: "note error" },
@@ -297,6 +313,12 @@
 
         const rows = [1, 2, 3, 4, 5, 6, 0].map((d) =>
             el("tr", {}, el("td", {}, HC.DAY_NAMES[d]), el("td", {}, HC.formatDay(place.week.days[d]))));
+        if (!HC.hasOpenHours(place.week.days)) {
+            render(dialog, place.name || LABEL, place.address,
+                el("table", {}, ...rows),
+                el("p", { class: "note" }, "This place has no open hours listed to add to your calendar."));
+            return;
+        }
         const subscribe = Boolean(HC.sanitizeHttpsUrl(CONFIG.backendUrl));
         const tzInput = el("input", {
             id: "hourscal-tz", list: "hourscal-tz-list", spellcheck: "false",

@@ -86,11 +86,25 @@ async function fetchJson(url, { method = "GET", headers = {}, body, timeoutMs = 
 
 // ---------- Tier 1: OpenStreetMap ($0) ----------
 
+function foldLatinLigatures(s) {
+    return s
+        .replace(/ß/g, "ss")
+        .replace(/æ/g, "ae")
+        .replace(/œ/g, "oe")
+        .replace(/ø/g, "o")
+        .replace(/ł/g, "l")
+        .replace(/đ/g, "d");
+}
+
 function nameTokens(s) {
-    return String(s || "")
-        .toLowerCase()
-        .replace(/['’]/g, "")
-        .replace(/[^a-z0-9]+/g, " ")
+    return foldLatinLigatures(
+        String(s || "")
+            .normalize("NFKD")
+            .replace(/\p{M}+/gu, "")
+            .toLowerCase(),
+    )
+        .replace(/['’`]/g, "")
+        .replace(/[^\p{L}\p{N}]+/gu, " ")
         .trim()
         .split(/\s+/)
         .filter((t) => t && t !== "the");
@@ -237,6 +251,23 @@ function hereItemToModel(item) {
     };
 }
 
+function isValidFeedId(id) {
+    return Boolean(id) && (OSM_ID_RE.test(id) || HERE_ID_RE.test(id) || GOOGLE_ID_RE.test(id));
+}
+
+function parseLatLng(rawLat, rawLng) {
+    if (rawLat === undefined || rawLng === undefined) return { lat: NaN, lng: NaN };
+    const sLat = String(rawLat).trim();
+    const sLng = String(rawLng).trim();
+    if (!sLat || !sLng) return { lat: NaN, lng: NaN };
+    const lat = Number(sLat);
+    const lng = Number(sLng);
+    if (!Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) {
+        return { lat: NaN, lng: NaN };
+    }
+    return { lat, lng };
+}
+
 function parseNearParam(raw) {
     const m = /^(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)$/.exec(String(raw || "").trim());
     if (!m) return { nearLat: NaN, nearLng: NaN };
@@ -263,10 +294,10 @@ function hereTitleMatchesQuery(title, name, rawQuery) {
 }
 
 async function lookupHerePlace({ name, address, lat, lng, nearLat = NaN, nearLng = NaN, rawQuery = "" }) {
-    const apiKey = HERE_API_KEY.value() || process.env.HERE_API_KEY;
-    if (!apiKey || !hereDailyBudget.consume()) return null;
     const q = rawQuery || [name, address].filter(Boolean).join(", ");
     if (!q) return null;
+    const apiKey = HERE_API_KEY.value() || process.env.HERE_API_KEY;
+    if (!apiKey || !hereDailyBudget.consume()) return null;
     const hasExactCoords = Number.isFinite(lat) && Number.isFinite(lng);
     const hasNearCoords = Number.isFinite(nearLat) && Number.isFinite(nearLng);
     const params = new URLSearchParams({ q, limit: "5", show: "tz", apiKey });
@@ -597,9 +628,12 @@ exports.hours = onRequest(
                 const name = HC.clean(req.query.name).slice(0, 140);
                 const address = HC.clean(req.query.address).slice(0, 200);
                 const placeId = HC.clean(req.query.placeId).slice(0, 300);
-                const lat = req.query.lat !== undefined && String(req.query.lat).trim() !== "" ? Number(req.query.lat) : NaN;
-                const lng = req.query.lng !== undefined && String(req.query.lng).trim() !== "" ? Number(req.query.lng) : NaN;
+                const { lat, lng } = parseLatLng(req.query.lat, req.query.lng);
                 const { nearLat, nearLng } = parseNearParam(req.query.near);
+                if (placeId && !isValidFeedId(placeId)) {
+                    send(res, 400, "application/json", { error: "Invalid placeId" });
+                    return;
+                }
                 if (!placeId && name.length < 2) {
                     send(res, 400, "application/json", { error: "Missing name or placeId" });
                     return;
@@ -622,8 +656,7 @@ exports.hours = onRequest(
                 }
                 const q = HC.clean(req.query.q).slice(0, 200);
                 const name = HC.clean(req.query.name).slice(0, 140);
-                const lat = req.query.lat !== undefined && String(req.query.lat).trim() !== "" ? Number(req.query.lat) : NaN;
-                const lng = req.query.lng !== undefined && String(req.query.lng).trim() !== "" ? Number(req.query.lng) : NaN;
+                const { lat, lng } = parseLatLng(req.query.lat, req.query.lng);
                 if (q.length < 2) {
                     send(res, 400, "application/json", { error: "Invalid q" });
                     return;
@@ -687,4 +720,4 @@ exports.hours = onRequest(
     },
 );
 
-exports._test = { detailsToIcs, nameMatches, hereTitleMatchesQuery, clientIp, ALLOWED_RESOLVE_ORIGINS: ALLOWED_ORIGINS };
+exports._test = { detailsToIcs, nameMatches, hereTitleMatchesQuery, parseLatLng, isValidFeedId, clientIp, ALLOWED_RESOLVE_ORIGINS: ALLOWED_ORIGINS };

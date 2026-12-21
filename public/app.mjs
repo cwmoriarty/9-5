@@ -291,6 +291,18 @@ function renderCalendar() {
 
         const samples = state.showSample ? SAMPLE_TEMPLATES[(state.dayOffset + idx) % 3] : [];
         const { open, personal } = layoutDay({ blocks, samples, win });
+        const carryBottom = open.reduce((max, o) => (o.carry ? Math.max(max, o.bottomPct) : max), 0);
+        const bannerTop = carryBottom > 0 ? Math.min(80, carryBottom + 1) : 0;
+        const bannerHeight = 18;
+        let bannerCollides = false;
+        if (holidayClosedBanner) {
+            for (const p of personal) {
+                if (p.topPct < bannerTop + bannerHeight && bannerTop < p.bottomPct) {
+                    p.collides = true;
+                    bannerCollides = true;
+                }
+            }
+        }
 
         for (const p of personal) {
             const ev = el("div", `cal-event cal-event-${p.type}`);
@@ -306,10 +318,15 @@ function renderCalendar() {
             const btn = el("button", "cal-event cal-event-sunblock");
             btn.type = "button";
             btn.dataset.kind = "holiday-closed";
-            btn.style.top = "0%";
-            btn.style.height = "18%";
-            btn.style.left = "0";
-            btn.style.right = "0";
+            btn.style.top = `${bannerTop.toFixed(1)}%`;
+            btn.style.height = `${bannerHeight}%`;
+            if (bannerCollides) {
+                btn.style.right = "0";
+                btn.style.width = "50%";
+            } else {
+                btn.style.left = "0";
+                btn.style.right = "0";
+            }
             btn.title = `${place.name} — Closed (${applied.name})`;
             btn.append(
                 el("span", "event-sunblock-text", place.name),
@@ -487,24 +504,58 @@ function buildIcsText() {
     });
 }
 
+function downloadBlobIcs(text, filename) {
+    const blob = new Blob([text], { type: "text/calendar;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    a.style.display = "none";
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+}
+
+function downloadCurrentIcs() {
+    downloadBlobIcs(buildIcsText(), `${HC.slugify(state.place.name)}-hours.ics`);
+}
+
 function syncLinks() {
     const { place } = state;
     const filename = `${HC.slugify(place.name)}-hours.ics`;
-    const dataUrl = `data:text/calendar;charset=utf-8,${encodeURIComponent(buildIcsText())}`;
-    const feed = feedUrls();
+    const canAdd = HC.hasOpenHours(place.days, place.publicHoliday);
+    const feed = canAdd ? feedUrls() : null;
     const apple = $("appleCalBtn");
     const google = $("googleCalBtn");
+    const dl = $("downloadIcsLink");
 
-    if (feed) {
+    for (const ctrl of [apple, google, dl]) {
+        if (canAdd) ctrl.removeAttribute("aria-disabled");
+        else ctrl.setAttribute("aria-disabled", "true");
+    }
+
+    if (!canAdd) {
+        apple.href = "#";
+        apple.removeAttribute("download");
+        google.href = "#";
+        dl.href = "#";
+        dl.removeAttribute("download");
+        $("webCal").value = "";
+    } else if (feed) {
         apple.href = feed.webcal;
         apple.removeAttribute("download");
         google.href = `https://calendar.google.com/calendar/r?cid=${encodeURIComponent(feed.webcal)}`;
         $("webCal").value = feed.https;
+        dl.href = feed.https;
+        dl.download = filename;
     } else {
-        apple.href = dataUrl;
-        apple.download = filename;
+        apple.href = "#download-ics";
+        apple.removeAttribute("download");
         google.href = GOOGLE_IMPORT_URL;
         $("webCal").value = "";
+        dl.href = "#download-ics";
+        dl.download = filename;
     }
     $("showUrlAction").hidden = !feed;
     $("showUrlSep").hidden = !feed;
@@ -514,32 +565,47 @@ function syncLinks() {
         $("clockToggle").setAttribute("aria-expanded", "false");
     }
 
-    const dl = $("downloadIcsLink");
-    dl.href = dataUrl;
-    dl.download = filename;
     const mapsLink = $("mapsLink");
     mapsLink.href = HC.sanitizeHttpsUrl(place.url) || googleSearchUrl(place.name, place.address);
     mapsLink.textContent = "Open in Google Maps";
-    $("feedHint").textContent = `Events include the place name, address in Location, and Free availability. ${holidayPolicySummary(place)}.`;
+    if (!canAdd) {
+        $("feedHint").textContent = place.businessStatus === "CLOSED_PERMANENTLY"
+            ? "This place is permanently closed — no opening hours to add."
+            : place.businessStatus === "CLOSED_TEMPORARILY"
+                ? "This place is temporarily closed — no opening hours to add."
+                : "No opening hours listed for this place yet.";
+    } else {
+        $("feedHint").textContent = `Events include the place name, address in Location, and Free availability. ${holidayPolicySummary(place)}.`;
+    }
     $("actionNote").textContent = "";
 }
 
-function triggerDownload() {
-    const a = document.createElement("a");
-    a.href = $("downloadIcsLink").href;
-    a.download = $("downloadIcsLink").download;
-    document.body.append(a);
-    a.click();
-    a.remove();
-}
-
-$("appleCalBtn").addEventListener("click", () => {
-    if (!feedUrls()) $("actionNote").textContent = "Downloaded. Open the file to add it to Apple Calendar.";
+$("downloadIcsLink").addEventListener("click", (e) => {
+    e.preventDefault();
+    if (e.currentTarget.getAttribute("aria-disabled") === "true") return;
+    downloadCurrentIcs();
+    $("actionNote").textContent = "Downloaded .ics file.";
 });
 
-$("googleCalBtn").addEventListener("click", () => {
+$("appleCalBtn").addEventListener("click", (e) => {
+    if (e.currentTarget.getAttribute("aria-disabled") === "true") {
+        e.preventDefault();
+        return;
+    }
+    if (!feedUrls()) {
+        e.preventDefault();
+        downloadCurrentIcs();
+        $("actionNote").textContent = "Downloaded. Open the file to add it to Apple Calendar.";
+    }
+});
+
+$("googleCalBtn").addEventListener("click", (e) => {
+    if (e.currentTarget.getAttribute("aria-disabled") === "true") {
+        e.preventDefault();
+        return;
+    }
     if (feedUrls()) return;
-    triggerDownload();
+    downloadCurrentIcs();
     $("actionNote").textContent = "Downloaded. In the Google Calendar tab, choose the file under Import.";
 });
 
@@ -624,11 +690,16 @@ function setPlace(place) {
     syncLinks();
     renderCalendar();
 
-    // If hours came directly from OSM and we have a feed backend, quietly resolve
+    // If hours came directly from OSM without an ID and we have a feed backend, quietly resolve
     // the Place ID in the background so webcal:// subscriptions work too.
     const base = HC.sanitizeHttpsUrl(CONFIG.backendUrl).replace(/\/+$/, "");
-    if (base && !place.placeId && place.name) {
+    if (base && !place.placeId && place.name && HC.hasOpenHours(place.days, place.publicHoliday)) {
         const q = new URLSearchParams({ q: [place.name, place.address].filter(Boolean).join(", ").slice(0, 200) });
+        q.set("name", place.name.slice(0, 140));
+        if (Number.isFinite(place.lat) && Number.isFinite(place.lng)) {
+            q.set("lat", place.lat.toFixed(6));
+            q.set("lng", place.lng.toFixed(6));
+        }
         fetch(`${base}/hours/resolve?${q}`)
             .then((r) => (r.ok ? r.json() : null))
             .then((d) => {
@@ -806,6 +877,14 @@ function getMapCenter() {
 }
 
 function getMapViewbox() {
+    if (mapMode === "apple" && amap?.region) {
+        const { center, span } = amap.region;
+        const west = center.longitude - span.longitudeDelta / 2;
+        const east = center.longitude + span.longitudeDelta / 2;
+        const north = center.latitude + span.latitudeDelta / 2;
+        const south = center.latitude - span.latitudeDelta / 2;
+        return `${west},${north},${east},${south}`;
+    }
     if (mapMode === "google" && gmap) {
         const b = gmap.getBounds();
         if (!b) return null;
@@ -870,13 +949,22 @@ function focusPin(lat, lng, pan = true) {
             });
         }
         amap.addAnnotation(amarker);
-        if (pan) amap.setCenterAnimated(coord, true);
+        if (pan) {
+            if ((amap.region?.span?.latitudeDelta || 0) > 0.05) {
+                amap.setRegionAnimated(new mapkit.CoordinateRegion(coord, new mapkit.CoordinateSpan(0.012, 0.012)), true);
+            } else {
+                amap.setCenterAnimated(coord, true);
+            }
+        }
         return;
     }
     if (mapMode === "google" && gmap) {
         if (gmarker) gmarker.position = { lat, lng };
         else if (GMarkerClass) gmarker = new GMarkerClass({ map: gmap, position: { lat, lng } });
-        if (pan) gmap.panTo({ lat, lng });
+        if (pan) {
+            gmap.panTo({ lat, lng });
+            if ((gmap.getZoom() || 16) < 14) gmap.setZoom(16);
+        }
         return;
     }
     if (!map) return;
@@ -887,7 +975,10 @@ function focusPin(lat, lng, pan = true) {
         selectedMarker.unbindPopup();
         selectedMarker.setLatLng([lat, lng]);
     }
-    if (pan) map.panTo([lat, lng]);
+    if (pan) {
+        if (map.getZoom() < 14) map.setView([lat, lng], 16);
+        else map.panTo([lat, lng]);
+    }
 }
 
 async function fetchBackendPlace({ name = "", address = "", lat, lng, nearLat, nearLng, placeId = "" }) {
@@ -947,13 +1038,21 @@ function showPending(name) {
     setMapStatus(name && name !== "place" ? `Loading ${name}…` : "Loading…");
 }
 
-function showLookupFailed() {
-    $("placeSubline").textContent = "Couldn't load hours for this place. Try another spot or search.";
-    setMapStatus("Could not load hours for that place");
+function showLookupFailed(failedName) {
+    const { place } = state;
+    renderStatus(placeNow(place.utcOffsetMinutes, new Date(), place.timeZone));
+    if (Number.isFinite(place.lat) && Number.isFinite(place.lng)) {
+        focusPin(place.lat, place.lng, false);
+    }
+    const label = failedName && failedName !== "place" ? `"${failedName}"` : "that place";
+    $("actionNote").textContent = `Couldn't load hours for ${label}.`;
+    setMapStatus(`Could not load hours for ${label}`);
 }
 
 async function selectCandidate(item, { pan = true } = {}) {
-    // Each click gets a sequence number; results from older clicks are dropped.
+    // Each selection cancels any pending map tap or older lookup so stale responses never overwrite newer picks.
+    clearTimeout(appleTapTimer);
+    clickLookupId += 1;
     const seq = ++selectSeq;
     const stale = () => seq !== selectSeq;
     showPending(item.name);
@@ -962,25 +1061,26 @@ async function selectCandidate(item, { pan = true } = {}) {
         if (Number.isFinite(item.lat) && Number.isFinite(item.lng)) focusPin(item.lat, item.lng, pan);
         try {
             let p = await fetchBackendPlace({ placeId: item.placeId, name: item.name, lat: item.lat, lng: item.lng });
-            if (stale()) return;
+            if (stale()) return false;
             if (!p && !CONFIG.backendUrl && CONFIG.mapsApiKey && !item.placeId.includes(":") && !item.placeId.startsWith("osm-")) {
                 p = await fetchGooglePlaceById(item.placeId);
-                if (stale()) return;
+                if (stale()) return false;
             }
             if (!p) {
-                showLookupFailed();
-                return;
+                showLookupFailed(item.name);
+                return false;
             }
             if (Number.isFinite(p.lat) && Number.isFinite(p.lng)) focusPin(p.lat, p.lng, pan);
             if (p.placeId) savePrefs({ placeId: p.placeId });
             setPlace(p);
             setMapStatus(p.name);
+            return true;
         } catch (err) {
-            if (stale()) return;
+            if (stale()) return false;
             console.error("Place lookup failed:", err);
-            showLookupFailed();
+            showLookupFailed(item.name);
+            return false;
         }
-        return;
     }
 
     const parsed = parseOsmHours(item.openingHours);
@@ -996,13 +1096,15 @@ async function selectCandidate(item, { pan = true } = {}) {
             name: item.name,
             address: item.address,
             url: googleSearchUrl(item.name, item.address),
+            lat: item.lat,
+            lng: item.lng,
             utcOffsetMinutes: null,
             days: parsed.days,
             ...(Array.isArray(parsed.publicHoliday) ? { publicHoliday: parsed.publicHoliday } : {}),
         });
         if (osmPlaceId) savePrefs({ placeId: osmPlaceId });
         setMapStatus(item.name);
-        return;
+        return true;
     }
 
     // Try shared 30-day cached backend waterfall (OSM -> HERE -> Google) first
@@ -1015,7 +1117,7 @@ async function selectCandidate(item, { pan = true } = {}) {
             nearLat: item.nearLat,
             nearLng: item.nearLng,
         });
-        if (stale()) return;
+        if (stale()) return false;
         if (backendHit) {
             if (Number.isFinite(backendHit.lat) && Number.isFinite(backendHit.lng)) {
                 focusPin(backendHit.lat, backendHit.lng, pan && !Number.isFinite(item.lat));
@@ -1023,10 +1125,10 @@ async function selectCandidate(item, { pan = true } = {}) {
             if (backendHit.placeId) savePrefs({ placeId: backendHit.placeId });
             setPlace(backendHit);
             setMapStatus(backendHit.name);
-            return;
+            return true;
         }
     } catch (err) {
-        if (stale()) return;
+        if (stale()) return false;
         console.warn("Backend waterfall lookup error:", err);
     }
 
@@ -1034,7 +1136,7 @@ async function selectCandidate(item, { pan = true } = {}) {
         try {
             const query = [item.name, item.address].filter(Boolean).join(", ");
             const googlePlace = await fetchGoogleFallback(query, item.lat ?? item.nearLat, item.lng ?? item.nearLng);
-            if (stale()) return;
+            if (stale()) return false;
             if (googlePlace) {
                 if (Number.isFinite(googlePlace.lat) && Number.isFinite(googlePlace.lng)) {
                     focusPin(googlePlace.lat, googlePlace.lng, pan && !Number.isFinite(item.lat));
@@ -1042,25 +1144,28 @@ async function selectCandidate(item, { pan = true } = {}) {
                 savePrefs({ placeId: googlePlace.placeId });
                 setPlace(googlePlace);
                 setMapStatus(googlePlace.name);
-                return;
+                return true;
             }
         } catch (err) {
-            if (stale()) return;
+            if (stale()) return false;
             console.error("Hours lookup failed:", err);
         }
     }
 
-    if (stale()) return;
+    if (stale()) return false;
     setPlace({
         placeId: "",
         osmKey: item.osmKey,
         name: item.name,
         address: item.address,
         url: googleSearchUrl(item.name, item.address),
+        lat: item.lat,
+        lng: item.lng,
         utcOffsetMinutes: null,
         days: new Array(7).fill(undefined),
     });
     setMapStatus(`No hours listed for ${item.name}`);
+    return true;
 }
 
 function elementToOsmItem(raw) {
@@ -1112,7 +1217,12 @@ function dedupeCandidates(list) {
     const seen = new Set();
     const out = [];
     for (const c of list) {
-        const key = (c.name || "").toLowerCase().replace(/[^a-z0-9]+/g, "");
+        const key = String(c.name || "")
+            .normalize("NFKD")
+            .replace(/\p{M}+/gu, "")
+            .toLowerCase()
+            .replace(/['’`]/g, "")
+            .replace(/[^\p{L}\p{N}]+/gu, "");
         if (!key || seen.has(key)) continue;
         seen.add(key);
         out.push(c);
@@ -1122,7 +1232,7 @@ function dedupeCandidates(list) {
 
 /** Handle clicking directly anywhere on the map (including tile labels and multi-tenant buildings). */
 async function selectAtMapPoint(lat, lng) {
-    const reqId = ++clickLookupId;
+    let reqId = ++clickLookupId;
     focusPin(lat, lng, false);
 
     const zoom = map?.getZoom() || 16;
@@ -1196,8 +1306,10 @@ async function selectAtMapPoint(lat, lng) {
         return;
     }
 
-    await selectCandidate(unique[0], { pan: false });
-    if (reqId !== clickLookupId) return;
+    const expectedSeq = selectSeq + 1;
+    const ok = await selectCandidate(unique[0], { pan: false });
+    if (!ok || selectSeq !== expectedSeq) return;
+    reqId = clickLookupId;
 
     // If the top match was permanently closed (stale tile label like "Back East") or several places
     // share the same building within 25m, offer a quick chooser popup right on the pin.
@@ -1564,7 +1676,12 @@ searchInput.addEventListener("keydown", (e) => {
         }
     }
 });
-searchInput.addEventListener("blur", () => setTimeout(closeSearch, 150));
+document.addEventListener("pointerdown", (e) => {
+    if (!searchResults.hidden && !e.target.closest?.(".map-search-box")) closeSearch();
+});
+document.addEventListener("focusin", (e) => {
+    if (!searchResults.hidden && !e.target.closest?.(".map-search-box")) closeSearch();
+});
 
 // ---------- Map init (Google Maps primary, automatic OpenStreetMap fallback) ----------
 
@@ -1731,10 +1848,12 @@ async function initAppleMap(initialToken) {
 
     const prefs = loadPrefs();
     const startCenter = validCenter(prefs.center);
+    const savedSpan = Number(prefs.appleSpan);
+    const startSpan = Number.isFinite(savedSpan) && savedSpan >= 0.001 && savedSpan <= 20 ? savedSpan : 0.012;
     const isDark = matchMedia("(prefers-color-scheme: dark)").matches;
     const region = new mapkit.CoordinateRegion(
         new mapkit.Coordinate(startCenter.lat, startCenter.lng),
-        new mapkit.CoordinateSpan(0.012, 0.012),
+        new mapkit.CoordinateSpan(startSpan, startSpan),
     );
     const opts = {
         region,
@@ -1800,7 +1919,13 @@ async function initAppleMap(initialToken) {
 
     amap.addEventListener("region-change-end", () => {
         const c = amap.center;
-        if (c) savePrefs({ center: { lat: c.latitude, lng: c.longitude } });
+        const span = amap.region?.span?.latitudeDelta;
+        if (c) {
+            savePrefs({
+                center: { lat: c.latitude, lng: c.longitude },
+                ...(Number.isFinite(span) ? { appleSpan: span } : {}),
+            });
+        }
     });
 }
 
@@ -1915,8 +2040,8 @@ const initialPlaceId = urlPlaceId || savedPlaceId;
 if (initialPlaceId && PLACE_ID_RE.test(initialPlaceId)) {
     // Load the saved or requested place immediately in parallel with the map instead of flashing the sample place.
     selectCandidate({ placeId: initialPlaceId, name: initialPlaceName || "place" }, { pan: Boolean(urlPlaceId) })
-        .then(() => {
-            if (state.place !== SAMPLE_PLACE) return;
+        .then((ok) => {
+            if (ok || selectSeq > 1) return;
             if (!urlPlaceId) savePrefs({ placeId: "" });
             setPlace(SAMPLE_PLACE);
             if (urlPlaceId) {
@@ -1926,8 +2051,8 @@ if (initialPlaceId && PLACE_ID_RE.test(initialPlaceId)) {
 } else if (initialPlaceName.length >= 2) {
     const bias = validCenter(loadPrefs().center);
     selectCandidate({ name: initialPlaceName, nearLat: bias.lat, nearLng: bias.lng }, { pan: true })
-        .then(() => {
-            if (state.place !== SAMPLE_PLACE) return;
+        .then((ok) => {
+            if (ok || selectSeq > 1) return;
             setPlace(SAMPLE_PLACE);
             $("actionNote").textContent = `Couldn't find "${initialPlaceName}". Showing sample place instead.`;
         });

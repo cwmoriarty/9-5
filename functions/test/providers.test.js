@@ -52,15 +52,29 @@ test("parseHereOpeningHours handles overnight hours, multiple blocks, and empty 
     assert.deepEqual(multi[1], [{ start: 540, end: 1020 }]);
 });
 
-test("nameMatches rejects nearby different businesses like The Cabot vs The Cabot Lodge", () => {
+test("nameMatches rejects nearby different businesses and matches accented or non-Latin names", () => {
     const { _test } = require("../index");
     assert.equal(_test.nameMatches("The Cabot", "The Cabot"), true);
     assert.equal(_test.nameMatches("Atomic Cafe Beverly", "Atomic Cafe"), true);
+    assert.equal(_test.nameMatches("Atomic Café", "Atomic Cafe"), true);
+    assert.equal(_test.nameMatches("Atomic Cafe\u0301", "Atomic Cafe"), true);
+    assert.equal(_test.nameMatches("Taquería El Sol", "Taqueria El Sol"), true);
+    assert.equal(_test.nameMatches("Bräuhaus Straße", "Brauhaus Strasse"), true);
+    assert.equal(_test.nameMatches("東京カフェ", "東京カフェ"), true);
+    assert.equal(_test.nameMatches("Кафе Пушкин", "Кафе Пушкин"), true);
     assert.equal(_test.nameMatches("The Cabot Lodge", "The Cabot"), false);
     assert.equal(_test.nameMatches("Cabot Street Pub", "The Cabot"), false);
     assert.equal(_test.nameMatches("Joe's Pizza", "Joes Pizza"), true);
     assert.equal(_test.hereTitleMatchesQuery("Smith, Jones & Co", "", "Smith, Jones & Co, 123 Main St, Boston, MA"), true);
     assert.equal(_test.hereTitleMatchesQuery("The Cabot Lodge", "", "The Cabot, 286 Cabot St, Beverly, MA"), false);
+
+    assert.deepEqual(_test.parseLatLng("42.5584", "-70.88"), { lat: 42.5584, lng: -70.88 });
+    assert.ok(Number.isNaN(_test.parseLatLng("999", "-70.88").lat));
+    assert.ok(Number.isNaN(_test.parseLatLng("", "").lat));
+    assert.equal(_test.isValidFeedId("osm-node-12345"), true);
+    assert.equal(_test.isValidFeedId("here:pds:place:840drt3n-abc12345"), true);
+    assert.equal(_test.isValidFeedId("ChIJpYzGhB8U44kRyEwhZcWP73M"), true);
+    assert.equal(_test.isValidFeedId("bad id/../../etc"), false);
 });
 
 test("parseOsmOpeningHours, PH rules, stripHereAddressPrefix, and parseUtcOffsetString", () => {

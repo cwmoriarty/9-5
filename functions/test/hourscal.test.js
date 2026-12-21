@@ -168,11 +168,26 @@ test("converts Places API periods", () => {
     assert.deepEqual(HC.periodsToDays([{ open: { day: 0, hour: 0, minute: 0 } }])[3], [{ start: 0, end: 1440 }]);
 });
 
-test("time zone helpers", () => {
+test("time zone helpers, NFC clean, hasOpenHours, and RFC 5545 non-empty fallback VEVENT", () => {
     assert.ok(HC.isValidTimeZone("America/New_York"));
     assert.ok(!HC.isValidTimeZone("Not/AZone"));
     assert.equal(HC.offsetToTimeZone(-300), "Etc/GMT+5");
     assert.equal(HC.offsetToTimeZone(330), "UTC");
+    assert.equal(HC.clean("Atomic Cafe\u0301"), "Atomic Café");
+    assert.equal(HC.hasOpenHours(new Array(7).fill(undefined)), false);
+    assert.equal(HC.hasOpenHours(Array.from({ length: 7 }, () => [])), false);
+    assert.equal(HC.hasOpenHours(Array.from({ length: 7 }, () => []), [{ start: 600, end: 840 }]), true);
+    assert.equal(HC.hasOpenHours(HC.parseWeek(BEVERLY).days), true);
+
+    const closedIcs = HC.buildIcs({
+        name: "Closed Venue",
+        days: Array.from({ length: 7 }, () => []),
+        timeZone: "America/New_York",
+        now: NOW,
+    });
+    assert.equal((closedIcs.match(/BEGIN:VEVENT/g) || []).length, 1);
+    assert.match(closedIcs.replace(/\r\n /g, ""), /SUMMARY:Closed Venue — Hours Not Listed\r\n/);
+    assert.match(closedIcs, /TRANSP:TRANSPARENT/);
 });
 
 test("extension copy of hourscal.js matches functions copy", () => {

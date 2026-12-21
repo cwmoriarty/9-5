@@ -26,14 +26,142 @@
     const TIME = String.raw`(?:noon|midnight|\d{1,2}(?:[:.]\d{2})?(?:\s*[ap]\.?\s*m\.?)?)`;
     const RANGE_RE = new RegExp(`(${TIME})\\s*(?:–|-|to|until)\\s*(${TIME})`, "gi");
 
-    /** Normalize the odd whitespace and dash characters Google Maps uses, stripping control chars. */
+    /** Normalize Unicode (NFC) and the odd whitespace/dash characters Google Maps uses, stripping control chars. */
     function clean(s) {
         return String(s == null ? "" : s)
+            .normalize("NFC")
             .replace(/[\x00-\x1f\x7f]/g, " ")
             .replace(/[\u00a0\u2007\u2009\u202f]/g, " ")
             .replace(/[\u2010-\u2015\u2212]/g, "–")
             .replace(/\s+/g, " ")
             .trim();
+    }
+
+    /** True when at least one weekday or public-holiday range has open hours. */
+    function hasOpenHours(days, publicHoliday) {
+        if (Array.isArray(days) && days.some((r) => Array.isArray(r) && r.length > 0)) return true;
+        return Array.isArray(publicHoliday) && publicHoliday.length > 0;
+    }
+
+    const OSM_DAY_MAP = { su: 0, mo: 1, tu: 2, we: 3, th: 4, fr: 5, sa: 6 };
+    const OSM_DAY_TOKEN = "(?:mo|tu|we|th|fr|sa|su)";
+    const OSM_DAY_SPEC_RE = new RegExp(
+        `^(${OSM_DAY_TOKEN}(?:\\s*-\\s*${OSM_DAY_TOKEN})?(?:\\s*,\\s*${OSM_DAY_TOKEN}(?:\\s*-\\s*${OSM_DAY_TOKEN})?)*)\\s+(.+)$`,
+        "i",
+    );
+    const OSM_RANGE_RE = /^(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})$/;
+    const OSM_COMPLEX_RE = /\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec|sunrise|sunset|dawn|dusk|week|easter|sh)\b/i;
+    const OSM_COMMA_CLAUSE_RE = /(?<=(?:\d{1,2}:\d{2}|off|closed|open|24\/7))\s*,\s*(?=(?:(?:mo|tu|we|th|fr|sa|su|ph)\b[\s,-]*)+(?:off\b|closed\b|open\b|24\/7\b|\d{1,2}:\d{2}))/i;
+
+    function expandOsmDaySpec(spec) {
+        const out = new Set();
+        for (const part of spec.toLowerCase().split(",")) {
+            const trimmed = part.trim();
+            if (trimmed.includes("-")) {
+                const [a, b] = trimmed.split("-").map((s) => OSM_DAY_MAP[s.trim()]);
+                if (a === undefined || b === undefined) return null;
+                let d = a;
+                for (let i = 0; i < 7; i++) {
+                    out.add(d);
+                    if (d === b) break;
+                    d = (d + 1) % 7;
+                }
+            } else {
+                const d = OSM_DAY_MAP[trimmed];
+                if (d === undefined) return null;
+                out.add(d);
+            }
+        }
+        return [...out];
+    }
+
+    function parseOsmTimeRanges(str) {
+        const t = str.trim().toLowerCase();
+        if (t === "off" || t === "closed") return [];
+        if (t === "open" || t === "24/7" || t === "00:00-24:00") return [{ start: 0, end: 1440 }];
+        const ranges = [];
+        for (const seg of t.split(",")) {
+            const m = OSM_RANGE_RE.exec(seg.trim());
+            if (!m) return null;
+            const sh = Number(m[1]);
+            const sm = Number(m[2]);
+            const eh = Number(m[3]);
+            const em = Number(m[4]);
+            if (sh > 24 || sm > 59 || eh > 29 || em > 59) return null;
+            const start = sh * 60 + sm;
+            let end = eh * 60 + em;
+            if (end <= start) end += 1440;
+            ranges.push({ start, end });
+        }
+        return ranges.length ? ranges : null;
+    }
+
+    /**
+     * Parse an OpenStreetMap `opening_hours` string into { days, found, publicHoliday } or null if complex/unparseable.
+     * Supports semicolon and comma-separated day rules (e.g. "Mo-Th 08:00-14:00, Fr-Su 08:00-15:00") and PH clauses.
+     */
+    function parseOsmOpeningHoursFull(raw) {
+        if (!raw || typeof raw !== "string" || /"/.test(raw)) return null;
+        const cleaned = raw.normalize("NFC").replace(/[\u2010-\u2015\u2212]/g, "-").replace(/\s+/g, " ").trim();
+        if (!cleaned || OSM_COMPLEX_RE.test(cleaned)) return null;
+        if (/^24\/7$/i.test(cleaned)) {
+            return { days: Array.from({ length: 7 }, () => [{ start: 0, end: 1440 }]), found: 7, publicHoliday: undefined };
+        }
+
+        const days = Array.from({ length: 7 }, () => undefined);
+        let publicHoliday = undefined;
+        let parsedAny = false;
+        const clauses = cleaned.split(";").flatMap((c) => c.trim().split(OSM_COMMA_CLAUSE_RE));
+
+        for (const rawClause of clauses) {
+            const clause = rawClause.trim();
+            if (!clause) continue;
+            const phOnly = /^ph\s+(.+)$/i.exec(clause);
+            if (phOnly) {
+                const phRanges = parseOsmTimeRanges(phOnly[1]);
+                if (phRanges !== null) publicHoliday = phRanges.map((r) => ({ ...r }));
+                continue;
+            }
+            if (/^ph$/i.test(clause)) continue;
+
+            const hasPh = /\bph\b/i.test(clause);
+            const withoutPh = clause.replace(/\bph\s*,\s*/gi, "").replace(/\s*,\s*ph\b/gi, "").trim();
+            const dayMatch = OSM_DAY_SPEC_RE.exec(withoutPh);
+            if (dayMatch) {
+                const targetDays = expandOsmDaySpec(dayMatch[1]);
+                const ranges = parseOsmTimeRanges(dayMatch[2]);
+                if (!targetDays || ranges === null) return null;
+                for (const d of targetDays) days[d] = ranges.map((r) => ({ ...r }));
+                if (hasPh) publicHoliday = ranges.map((r) => ({ ...r }));
+                parsedAny = true;
+                continue;
+            }
+            const bare = parseOsmTimeRanges(withoutPh);
+            if (bare !== null) {
+                for (let d = 0; d < 7; d++) days[d] = bare.map((r) => ({ ...r }));
+                parsedAny = true;
+                continue;
+            }
+            return null;
+        }
+        if (!parsedAny) return null;
+        let found = 0;
+        for (let d = 0; d < 7; d++) {
+            if (days[d] === undefined) days[d] = [];
+            else found += 1;
+        }
+        return { days, found, publicHoliday };
+    }
+
+    function parseOsmOpeningHours(raw) {
+        return parseOsmOpeningHoursFull(raw)?.days || null;
+    }
+
+    function formatOsmAddress(tags = {}) {
+        const street = [tags["addr:housenumber"], tags["addr:street"]].filter(Boolean).join(" ");
+        const cityState = [tags["addr:city"], tags["addr:state"]].filter(Boolean).join(", ");
+        const tail = [cityState, tags["addr:postcode"]].filter(Boolean).join(" ");
+        return [street, tail].filter(Boolean).join(", ");
     }
 
     function parseTime(token) {
@@ -448,7 +576,9 @@
         const groups = groupWeek(opts.days);
         const excludedKeys = new Set(holidaysList.map((h) => h.key));
         const openWeekdays = new Set();
+        let eventCount = 0;
         for (const g of groups) {
+            eventCount += 1;
             for (const d of g.days) openWeekdays.add(d);
             // First non-excluded date on or after today that falls on one of the group's days,
             // so DTSTART is always a real open occurrence and never collides with an EXDATE.
@@ -493,6 +623,7 @@
         for (const h of holidaysList) {
             if (holidayRanges.length > 0) {
                 for (const r of holidayRanges) {
+                    eventCount += 1;
                     const holDesc = buildDesc(`${name} — Holiday hours for ${h.name} (${formatDay([r])})`);
                     lines.push(
                         "BEGIN:VEVENT",
@@ -512,6 +643,7 @@
                     lines.push("TRANSP:TRANSPARENT", "END:VEVENT");
                 }
             } else if (openWeekdays.has(h.dow)) {
+                eventCount += 1;
                 const holDesc = buildDesc(`${name} — Marked closed for ${h.name}`);
                 lines.push(
                     "BEGIN:VEVENT",
@@ -532,6 +664,28 @@
             }
         }
 
+        // RFC 5545 §3.6 requires at least one component inside VCALENDAR. If a place has no open hours
+        // (e.g. a subscribed business later closed), emit a single Free notice so clients refresh cleanly.
+        if (eventCount === 0) {
+            const emptyDesc = buildDesc(`${name} — No opening hours currently listed`);
+            lines.push(
+                "BEGIN:VEVENT",
+                `UID:${hash(key)}-no-hours@9-5.app`,
+                `DTSTAMP:${icsUtc(now)}`,
+                `DTSTART;VALUE=DATE:${icsDate(today, 0)}`,
+                `DTEND;VALUE=DATE:${icsDate(today, 1)}`,
+                `SUMMARY:${escapeText(`${name} — Hours Not Listed`)}`,
+            );
+            if (address) lines.push(`LOCATION:${escapeText(address)}`);
+            lines.push(
+                `DESCRIPTION:${escapeText(emptyDesc)}`,
+                "CATEGORIES:Opening Hours",
+                "STATUS:CONFIRMED",
+            );
+            if (safeUrl) lines.push(`URL:${safeUrl}`);
+            lines.push("TRANSP:TRANSPARENT", "END:VEVENT");
+        }
+
         lines.push("END:VCALENDAR");
         return lines.map(foldLine).join("\r\n") + "\r\n";
     }
@@ -539,9 +693,13 @@
     return {
         DAY_NAMES,
         clean,
+        hasOpenHours,
         parseDayHours,
         parseWeek,
         periodsToDays,
+        parseOsmOpeningHours,
+        parseOsmOpeningHoursFull,
+        formatOsmAddress,
         groupWeek,
         formatMinutes,
         formatDay,

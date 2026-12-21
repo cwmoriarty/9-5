@@ -15,11 +15,16 @@ class TtlCache {
             this.map.delete(key);
             return undefined;
         }
+        // Refresh insertion order so eviction is true O(1) LRU rather than FIFO.
+        this.map.delete(key);
+        this.map.set(key, hit);
         return hit.value;
     }
 
     set(key, value, ttlMs) {
-        if (this.map.size >= this.maxEntries) {
+        if (this.map.has(key)) {
+            this.map.delete(key);
+        } else if (this.map.size >= this.maxEntries) {
             this.map.delete(this.map.keys().next().value);
         }
         this.map.set(key, { value, expires: Date.now() + ttlMs });
@@ -54,7 +59,11 @@ class RateLimiter {
     allow(key, now = Date.now()) {
         const cur = this.hits.get(key);
         if (!cur || cur.resetAt <= now) {
-            if (this.hits.size >= this.maxKeys) {
+            if (cur) {
+                // Delete expired entry first so refreshing an existing IP never evicts another active IP's counter,
+                // and keeps Map insertion order sorted monotonically by resetAt.
+                this.hits.delete(key);
+            } else if (this.hits.size >= this.maxKeys) {
                 this.hits.delete(this.hits.keys().next().value);
             }
             this.hits.set(key, { count: 1, resetAt: now + this.windowMs });
