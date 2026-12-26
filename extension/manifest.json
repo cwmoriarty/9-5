@@ -1,7 +1,7 @@
 {
     "manifest_version": 3,
     "name": "9–5: Maps Hours to Calendar",
-    "version": "0.2.0",
+    "version": "0.3.0",
     "description": "Replaces \"Nearby\" on Google Maps place pages with \"Add hours to calendar\" for Apple Calendar and Google Calendar.",
     "homepage_url": "https://9-5.app",
     "icons": {
