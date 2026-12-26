@@ -2,8 +2,8 @@ import {
     WEEKDAY_SHORT, WEEKDAY_LONG, SAMPLE_TEMPLATES,
     allDayLabel, blocksForWeekday, timeWindow, gutterLabels, layoutDay,
     placeNow, addDays, openStatus, rangeLabel, longTime, shortTime, guessTimeZone,
-} from "./preview.mjs?v=5";
-import { parseOsmHours, formatOsmAddress } from "./osm-hours.mjs?v=5";
+} from "./preview.mjs?v=6";
+import { parseOsmHours, formatOsmAddress } from "./osm-hours.mjs?v=6";
 
 const HC = globalThis.HoursCal;
 const CONFIG = {

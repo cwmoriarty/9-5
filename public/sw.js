@@ -2,16 +2,16 @@
 // - Navigations: NetworkFirst with cached offline shell fallback
 // - Versioned static assets & icons: CacheFirst
 // - Non-bypassed /hours/place responses: StaleWhileRevalidate (bounded to 80 entries)
-const SHELL_CACHE = "nine-to-five-shell-v5";
+const SHELL_CACHE = "nine-to-five-shell-v6";
 const API_CACHE = "nine-to-five-api-v1";
 const MAX_API_ENTRIES = 80;
 const PRECACHE_URLS = [
     "/",
-    "./app.css?v=5",
-    "./hourscal.js?v=5",
-    "./app.mjs?v=5",
-    "./preview.mjs?v=5",
-    "./osm-hours.mjs?v=5",
+    "./app.css?v=6",
+    "./hourscal.js?v=6",
+    "./app.mjs?v=6",
+    "./preview.mjs?v=6",
+    "./osm-hours.mjs?v=6",
     "./manifest.webmanifest",
     "./favicon.svg",
     "./icon-192.png",

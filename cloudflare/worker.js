@@ -23,7 +23,7 @@ const HERE_ID_RE = /^here:[A-Za-z0-9:_-]{8,240}$/;
 const OSM_ID_RE = /^osm-(?:node|way|relation)-\d{1,18}$/;
 const SAFE_TZ_RE = /^[A-Za-z0-9_+-]+(?:\/[A-Za-z0-9_+-]+)*$/;
 const STATIC_ASSET_RE = /^\/(?:(?:app|sunblock)\.css|(?:app|preview|osm-hours)\.mjs|hourscal\.js|manifest\.webmanifest|favicon\.(?:svg|ico)|apple-touch-icon\.png|icon-(?:192|512)\.png|og-card\.png)$/;
-const STATIC_CACHE_VER = "s5";
+const STATIC_CACHE_VER = "s6";
 
 function parseBundleIds(raw) {
     const parts = String(raw || "").split(",").map((s) => s.trim()).filter(Boolean);
@@ -524,7 +524,8 @@ export default {
                 outH.set("X-Hours-Cache", "EDGE");
                 return new Response(isHead ? null : hit.body, { status: hit.status, headers: outH });
             }
-            const res = await fetch(ORIGIN + path, { method: "GET" });
+            const originUrl = ORIGIN + path + (hasVer ? `?v=${ver}` : "");
+            const res = await fetch(originUrl, { method: "GET", headers: { "Cache-Control": "no-cache" } });
             if (res.status === 200) {
                 const body = await res.arrayBuffer();
                 const outH = new Headers(res.headers);
