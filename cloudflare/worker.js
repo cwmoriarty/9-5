@@ -23,7 +23,7 @@ const HERE_ID_RE = /^here:[A-Za-z0-9:_-]{8,240}$/;
 const OSM_ID_RE = /^osm-(?:node|way|relation)-\d{1,18}$/;
 const SAFE_TZ_RE = /^[A-Za-z0-9_+-]+(?:\/[A-Za-z0-9_+-]+)*$/;
 const STATIC_ASSET_RE = /^\/(?:(?:app|sunblock)\.css|(?:app|preview|osm-hours)\.mjs|(?:hourscal|config)\.js|favicon\.(?:svg|ico)|apple-touch-icon\.png|og-card\.png)$/;
-const STATIC_CACHE_VER = "s3";
+const STATIC_CACHE_VER = "s4";
 
 function baseHeaders(contentType, cacheControl) {
     return new Headers({
@@ -464,7 +464,7 @@ export default {
                 if (originRes.status === 200) {
                     const htmlText = await originRes.text();
                     const storeH = new Headers(originRes.headers);
-                    storeH.set("Cache-Control", "public, max-age=120");
+                    storeH.set("Cache-Control", "public, max-age=60");
                     ctx.waitUntil(edgeCache.put(htmlCacheKey, new Response(htmlText, { status: 200, headers: storeH })));
                     const outH = new Headers(originRes.headers);
                     outH.set("Cache-Control", "no-cache");
