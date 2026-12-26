@@ -75,6 +75,10 @@ test("nameMatches rejects nearby different businesses and matches accented or no
     assert.equal(_test.isValidFeedId("here:pds:place:840drt3n-abc12345"), true);
     assert.equal(_test.isValidFeedId("ChIJpYzGhB8U44kRyEwhZcWP73M"), true);
     assert.equal(_test.isValidFeedId("bad id/../../etc"), false);
+    assert.deepEqual(_test.parseBundleIds("osm-node-1, bad id, here:pds:place:abc12345, osm-node-1"), ["osm-node-1", "here:pds:place:abc12345"]);
+    assert.equal(_test.sourceForPlaceId("osm-node-123"), "osm");
+    assert.equal(_test.sourceForPlaceId("here:pds:place:abc12345"), "here");
+    assert.equal(_test.sourceForPlaceId("ChIJpYzGhB8U44kRyEwhZcWP73M"), "google");
 });
 
 test("parseOsmOpeningHours, PH rules, stripHereAddressPrefix, and parseUtcOffsetString", () => {

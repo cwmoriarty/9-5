@@ -94,3 +94,8 @@ for (const size of [16, 48, 128]) {
     writeFileSync(file, renderIcon(size));
     console.log(`wrote ${path.relative(root, file)} (${size}x${size})`);
 }
+for (const size of [192, 512]) {
+    const file = path.join(root, "public", `icon-${size}.png`);
+    writeFileSync(file, renderIcon(size));
+    console.log(`wrote ${path.relative(root, file)} (${size}x${size})`);
+}

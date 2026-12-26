@@ -2,8 +2,8 @@ import {
     WEEKDAY_SHORT, WEEKDAY_LONG, SAMPLE_TEMPLATES,
     allDayLabel, blocksForWeekday, timeWindow, gutterLabels, layoutDay,
     placeNow, addDays, openStatus, rangeLabel, longTime, shortTime, guessTimeZone,
-} from "./preview.mjs?v=3";
-import { parseOsmHours, formatOsmAddress } from "./osm-hours.mjs?v=3";
+} from "./preview.mjs?v=5";
+import { parseOsmHours, formatOsmAddress } from "./osm-hours.mjs?v=5";
 
 const HC = globalThis.HoursCal;
 const CONFIG = {
@@ -45,7 +45,8 @@ const SAMPLE_PLACE = {
         "Wednesday, 9:30 AM to 6 PM; Thursday, 9:30 AM to 6 PM; Friday, 9:30 AM to 6 PM; Saturday, 10 AM to 5 PM").days,
 };
 
-const state = { place: SAMPLE_PLACE, dayOffset: 0, showSample: false, holidays: "" };
+const state = { place: SAMPLE_PLACE, dayOffset: 0, showSample: false, holidays: "", bundle: [] };
+const MAX_BUNDLE = 8;
 const $ = (id) => document.getElementById(id);
 
 function validCenter(c) {
@@ -148,7 +149,7 @@ function el(tag, className, text) {
 
 function activeHolidayRule(place = state.place) {
     const hasOsmPh = Array.isArray(place.publicHoliday);
-    if (state.holidays === "major" || state.holidays === "us") {
+    if (HC.isHolidayMode(state.holidays)) {
         return { mode: state.holidays, ranges: [], source: "user" };
     }
     if (hasOsmPh) {
@@ -160,33 +161,59 @@ function activeHolidayRule(place = state.place) {
 function holidayPolicySummary(place = state.place) {
     const rule = activeHolidayRule(place);
     if (rule.mode && rule.ranges.length > 0) {
-        return `Holiday hours (${HC.formatDay(rule.ranges)}) on US federal holidays`;
+        return `Holiday hours (${HC.formatDay(rule.ranges)}) on public holidays`;
     }
-    if (rule.mode === "major") return "Skips 6 major US holidays";
+    if (rule.mode === "major") return "Skips 6 major US holidays (+ observed)";
     if (rule.mode === "us") {
         return rule.source === "osm"
             ? "Skips US federal holidays (from OpenStreetMap)"
-            : "Skips 11 US federal holidays";
+            : "Skips 11 US federal holidays (+ observed)";
     }
+    if (rule.mode === "ca") return "Skips Canada statutory holidays";
+    if (rule.mode === "uk") return "Skips UK bank holidays (+ substitute days)";
+    if (rule.mode === "eu") return "Skips major EU public holidays";
     return "Regular weekly hours — check holiday hours before going";
 }
 
 const SHORT_HOLIDAY_NAMES = {
     "New Year's Day": "New Year's",
+    "New Year's Day (Observed)": "New Year's*",
+    "New Year's Day (Substitute)": "New Year's*",
     "Martin Luther King Jr. Day": "MLK Jr.",
     "Presidents' Day": "Presidents'",
+    "Good Friday": "Good Fri",
+    "Easter Monday": "Easter Mon",
+    "Victoria Day": "Victoria",
+    "Early May Bank Holiday": "May Bank",
+    "Spring Bank Holiday": "Spring Bank",
     "Memorial Day": "Memorial",
     "Juneteenth": "Juneteenth",
+    "Juneteenth (Observed)": "Juneteenth*",
+    "Canada Day": "Canada Day",
     "Independence Day": "July 4",
+    "Independence Day (Observed)": "July 4*",
+    "Summer Bank Holiday": "Summer Bank",
     "Labor Day": "Labor Day",
+    "Labour Day": "Labour Day",
+    "Truth & Reconciliation Day": "Truth & Rec",
     "Columbus Day": "Columbus",
-    "Veterans Day": "Veterans",
+    "Thanksgiving": "Thanksgiving",
     "Thanksgiving Day": "Thanksgiving",
+    "Veterans Day": "Veterans",
+    "Veterans Day (Observed)": "Veterans*",
+    "Remembrance Day": "Remembrance",
+    "Ascension Day": "Ascension",
+    "Whit Monday": "Whit Mon",
     "Christmas Day": "Christmas",
+    "Christmas Day (Observed)": "Christmas*",
+    "Christmas Day (Substitute)": "Christmas*",
+    "Boxing Day": "Boxing Day",
+    "Boxing Day (Substitute)": "Boxing*",
+    "St. Stephen's Day": "St. Stephen's",
 };
 
 function shortHolidayName(name) {
-    return SHORT_HOLIDAY_NAMES[name] || String(name || "Holiday").replace(/ Day$/, "");
+    return SHORT_HOLIDAY_NAMES[name] || String(name || "Holiday").replace(/ Day$/, "").replace(/ \((Observed|Substitute)\)$/, "*");
 }
 
 let lastRenderedClock = "";
@@ -521,7 +548,7 @@ function feedUrls() {
     if (state.place.placeId.startsWith("osm-")) {
         qs.set("tz", Intl.DateTimeFormat().resolvedOptions().timeZone);
     }
-    if (state.holidays === "major" || state.holidays === "us") {
+    if (HC.isHolidayMode(state.holidays)) {
         qs.set("holidays", state.holidays);
     }
     const query = qs.toString();
@@ -616,17 +643,125 @@ function syncLinks() {
     const mapsLink = $("mapsLink");
     mapsLink.href = HC.sanitizeHttpsUrl(place.url) || googleSearchUrl(place.name, place.address);
     mapsLink.textContent = "Open in Google Maps";
-    if (!canAdd) {
-        $("feedHint").textContent = place.businessStatus === "CLOSED_PERMANENTLY"
+    $("feedHint").textContent = !canAdd
+        ? (place.businessStatus === "CLOSED_PERMANENTLY"
             ? "This place is permanently closed — no opening hours to add."
             : place.businessStatus === "CLOSED_TEMPORARILY"
                 ? "This place is temporarily closed — no opening hours to add."
-                : "No opening hours listed for this place yet.";
-    } else {
-        $("feedHint").textContent = `Events include the place name, address in Location, and Free availability. ${holidayPolicySummary(place)}.`;
+                : "No opening hours listed for this place yet.")
+        : `Events include the place name, address in Location, and Free availability. ${holidayPolicySummary(place)}.`;
+    const bundleBtn = $("bundleAddBtn");
+    if (bundleBtn) {
+        const inBundle = Boolean(place.placeId && state.bundle.some((b) => b.placeId === place.placeId));
+        bundleBtn.textContent = inBundle ? "In bundle" : "Add to bundle";
     }
+    renderBundleBar();
     $("actionNote").textContent = "";
 }
+
+// ---------- Multi-place bundle ----------
+
+function bundleFeedUrls() {
+    const base = HC.sanitizeHttpsUrl(CONFIG.backendUrl).replace(/\/+$/, "");
+    const ids = state.bundle.map((b) => b.placeId).filter((id) => PLACE_ID_RE.test(id || ""));
+    if (!base || ids.length === 0) return null;
+    const qs = new URLSearchParams({ ids: ids.join(",") });
+    if (ids.some((id) => id.startsWith("osm-"))) {
+        qs.set("tz", Intl.DateTimeFormat().resolvedOptions().timeZone);
+    }
+    if (HC.isHolidayMode(state.holidays)) qs.set("holidays", state.holidays);
+    const https = `${base}/hours/bundle.ics?${qs.toString()}`;
+    return { https, webcal: https.replace(/^https:/, "webcal:"), ids };
+}
+
+function saveBundle() {
+    savePrefs({ bundle: state.bundle.slice(0, MAX_BUNDLE) });
+}
+
+function renderBundleBar() {
+    const bar = $("bundleBar");
+    if (!bar) return;
+    if (state.bundle.length === 0) {
+        bar.hidden = true;
+        return;
+    }
+    bar.hidden = false;
+    $("bundleTitle").textContent = `Bundle (${state.bundle.length})`;
+    const list = $("bundleList");
+    list.replaceChildren();
+    for (const item of state.bundle) {
+        const li = el("li", "bundle-chip");
+        const pick = el("button", "bundle-chip-name", item.name || item.placeId);
+        pick.type = "button";
+        pick.title = `View ${item.name || "place"}`;
+        pick.addEventListener("click", () => {
+            selectCandidate({ placeId: item.placeId, name: item.name }, { pan: true });
+        });
+        const rm = el("button", "bundle-chip-remove", "×");
+        rm.type = "button";
+        rm.setAttribute("aria-label", `Remove ${item.name || "place"} from bundle`);
+        rm.addEventListener("click", () => {
+            state.bundle = state.bundle.filter((b) => b.placeId !== item.placeId);
+            saveBundle();
+            syncLinks();
+        });
+        li.append(pick, rm);
+        list.append(li);
+    }
+    const urls = bundleFeedUrls();
+    const apple = $("bundleAppleBtn");
+    const google = $("bundleGoogleBtn");
+    if (urls) {
+        apple.href = urls.webcal;
+        google.href = `https://calendar.google.com/calendar/r?cid=${encodeURIComponent(urls.webcal)}`;
+    } else {
+        apple.href = "#";
+        google.href = "#";
+    }
+}
+
+$("bundleAddBtn").addEventListener("click", () => {
+    const { place } = state;
+    if (!HC.hasOpenHours(place.days, place.publicHoliday)) {
+        $("actionNote").textContent = "This place has no open hours to bundle.";
+        return;
+    }
+    if (!place.placeId || !PLACE_ID_RE.test(place.placeId)) {
+        $("actionNote").textContent = "Wait a moment for this place ID to load, then try again.";
+        return;
+    }
+    if (state.bundle.some((b) => b.placeId === place.placeId)) {
+        $("actionNote").textContent = `${place.name} is already in your bundle.`;
+        return;
+    }
+    if (state.bundle.length >= MAX_BUNDLE) {
+        $("actionNote").textContent = `Bundles hold up to ${MAX_BUNDLE} places.`;
+        return;
+    }
+    state.bundle.push({ placeId: place.placeId, name: place.name });
+    saveBundle();
+    syncLinks();
+    $("actionNote").textContent = `Added ${place.name} to bundle (${state.bundle.length}).`;
+});
+
+$("bundleShareBtn").addEventListener("click", async () => {
+    const ids = state.bundle.map((b) => b.placeId).filter(Boolean);
+    if (!ids.length) return;
+    const url = `${location.origin}${location.pathname}?bundle=${encodeURIComponent(ids.join(","))}`;
+    try {
+        await navigator.clipboard.writeText(url);
+        $("actionNote").textContent = "Bundle share link copied.";
+    } catch {
+        $("actionNote").textContent = url;
+    }
+});
+
+$("bundleClearBtn").addEventListener("click", () => {
+    state.bundle = [];
+    saveBundle();
+    syncLinks();
+    $("actionNote").textContent = "Bundle cleared.";
+});
 
 $("downloadIcsLink").addEventListener("click", (e) => {
     e.preventDefault();
@@ -712,7 +847,7 @@ $("optSample").addEventListener("change", (e) => {
 });
 $("optHolidays").addEventListener("change", (e) => {
     const v = e.target.value;
-    state.holidays = v === "major" || v === "us" ? v : "";
+    state.holidays = HC.isHolidayMode(v) ? v : "";
     savePrefs({ holidays: state.holidays });
     syncLinks();
     renderCalendar();
@@ -2117,10 +2252,37 @@ if (CONFIG.env) {
 state.showSample = loadPrefs().showSampleUserCal ?? false;
 $("optSample").checked = state.showSample;
 const savedHolidays = loadPrefs().holidays;
-state.holidays = savedHolidays === "major" || savedHolidays === "us" ? savedHolidays : "";
+state.holidays = HC.isHolidayMode(savedHolidays) ? savedHolidays : "";
 $("optHolidays").value = state.holidays;
 const bootParams = new URLSearchParams(location.search);
-const urlPlaceId = bootParams.get("place");
+const urlBundleIds = (bootParams.get("bundle") || "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter((id, idx, arr) => PLACE_ID_RE.test(id) && arr.indexOf(id) === idx)
+    .slice(0, MAX_BUNDLE);
+const savedBundle = Array.isArray(loadPrefs().bundle)
+    ? loadPrefs().bundle.filter((b) => b && PLACE_ID_RE.test(b.placeId || "")).slice(0, MAX_BUNDLE)
+    : [];
+state.bundle = urlBundleIds.length
+    ? urlBundleIds.map((placeId) => ({
+        placeId,
+        name: savedBundle.find((b) => b.placeId === placeId)?.name || "Loading…",
+    }))
+    : savedBundle;
+if (urlBundleIds.length) {
+    // Hydrate bundled place labels quietly in parallel so shared ?bundle= links show real names.
+    Promise.all(urlBundleIds.map((placeId) => fetchBackendPlace({ placeId }).catch(() => null)))
+        .then((places) => {
+            places.forEach((p, idx) => {
+                if (p?.name && state.bundle[idx]?.placeId === urlBundleIds[idx]) {
+                    state.bundle[idx].name = p.name;
+                }
+            });
+            saveBundle();
+            renderBundleBar();
+        });
+}
+const urlPlaceId = bootParams.get("place") || urlBundleIds[0] || "";
 const initialPlaceName = (bootParams.get("name") || "").trim().slice(0, 140);
 const savedPlaceId = !urlPlaceId && initialPlaceName.length < 2 ? loadPrefs().placeId : "";
 const initialPlaceId = urlPlaceId || savedPlaceId;
@@ -2157,3 +2319,9 @@ function refreshLiveClock() {
 }
 setInterval(refreshLiveClock, 60000);
 document.addEventListener("visibilitychange", refreshLiveClock);
+
+if ("serviceWorker" in navigator && location.protocol === "https:") {
+    window.addEventListener("load", () => {
+        navigator.serviceWorker.register("./sw.js").catch(() => {});
+    }, { once: true });
+}

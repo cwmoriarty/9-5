@@ -99,15 +99,29 @@ test("buildVtimezone handles DST, non-DST, half-hour, and UTC zones and formatCo
     assert.equal(HC.formatCompactWeek(HC.parseWeek(BEVERLY).days), "Mon–Fri 9:30 AM–6 PM · Sat 10 AM–5 PM · Sun Closed");
 });
 
-test("US holiday calculator and ICS holiday EXDATE + Closed/Modified events", () => {
+test("US holiday calculator (with observed dates) and ICS holiday EXDATE + Closed/Modified events", () => {
     const h2026 = HC.usHolidaysForYear(2026, "us");
-    assert.equal(h2026.length, 11);
-    assert.equal(HC.usHolidaysForYear(2026, "major").length, 6);
+    // 11 federal holidays + observed Friday July 3 (since July 4, 2026 is Saturday)
+    assert.ok(h2026.length >= 11);
+    assert.equal(HC.holidayOnDateKey("2026-07-03", "major")?.name, "Independence Day (Observed)");
+    assert.equal(HC.holidayOnDateKey("2027-07-05", "major")?.name, "Independence Day (Observed)");
     assert.equal(HC.holidayOnDateKey("2026-12-25", "major")?.name, "Christmas Day");
     assert.equal(HC.holidayOnDateKey("2026-11-26", "major")?.name, "Thanksgiving Day");
     assert.equal(HC.holidayOnDateKey("2026-05-25", "major")?.name, "Memorial Day");
     assert.equal(HC.holidayOnDateKey("2026-01-19", "major"), null);
     assert.equal(HC.holidayOnDateKey("2026-01-19", "us")?.name, "Martin Luther King Jr. Day");
+
+    // International holiday presets: Canada, UK (with substitute days), EU
+    assert.equal(HC.holidayOnDateKey("2026-04-03", "ca")?.name, "Good Friday");
+    assert.equal(HC.holidayOnDateKey("2026-05-18", "ca")?.name, "Victoria Day");
+    assert.equal(HC.holidayOnDateKey("2026-07-01", "ca")?.name, "Canada Day");
+    assert.equal(HC.holidayOnDateKey("2026-10-12", "ca")?.name, "Thanksgiving");
+    assert.equal(HC.holidayOnDateKey("2026-04-06", "uk")?.name, "Easter Monday");
+    assert.equal(HC.holidayOnDateKey("2026-05-04", "uk")?.name, "Early May Bank Holiday");
+    assert.equal(HC.holidayOnDateKey("2026-12-28", "uk")?.name, "Boxing Day (Substitute)");
+    assert.equal(HC.holidayOnDateKey("2026-05-01", "eu")?.name, "Labour Day");
+    assert.equal(HC.holidayOnDateKey("2026-05-14", "eu")?.name, "Ascension Day");
+    assert.equal(HC.holidayOnDateKey("2026-05-25", "eu")?.name, "Whit Monday");
 
     const icsMajor = HC.buildIcs({
         name: "Beverly Bootstraps Thrift Shop",
@@ -211,6 +225,32 @@ test("time zone helpers, NFC clean, hasOpenHours, and RFC 5545 non-empty fallbac
     assert.equal((closedIcs.match(/BEGIN:VEVENT/g) || []).length, 1);
     assert.match(closedIcs.replace(/\r\n /g, ""), /SUMMARY:Closed Venue — Hours Not Listed\r\n/);
     assert.match(closedIcs, /TRANSP:TRANSPARENT/);
+});
+
+test("buildBundleIcs merges multiple places with deduplicated VTIMEZONEs and valid folding", () => {
+    const daysA = HC.parseWeek("Monday, 9 AM to 5 PM; Tuesday, 9 AM to 5 PM").days;
+    const daysB = HC.parseWeek("Wednesday, 8 AM to 4 PM").days;
+    const bundleIcs = HC.buildBundleIcs({
+        places: [
+            { name: "East Shop", address: "1 Main St", lat: 42.55, lng: -70.88, days: daysA, timeZone: "America/New_York", key: "here:east" },
+            { name: "East Cafe", address: "2 Main St", lat: 42.56, lng: -70.89, days: daysB, timeZone: "America/New_York", key: "here:east2" },
+            { name: "West Bakery", address: "3 Coast Hwy", lat: 34.05, lng: -118.24, days: daysB, timeZone: "America/Los_Angeles", key: "here:west" },
+        ],
+        feedUrl: "https://9-5.app/hours/bundle.ics?ids=here:east,here:east2,here:west",
+        now: NOW,
+        refresh: "PT12H",
+        holidays: "ca",
+    });
+    const unfolded = bundleIcs.replace(/\r\n /g, "");
+    assert.match(unfolded, /X-WR-CALNAME:9–5 — Saved Places \(3\)\r\n/);
+    assert.equal((unfolded.match(/BEGIN:VTIMEZONE/g) || []).length, 2); // NY deduplicated + LA
+    assert.match(unfolded, /SUMMARY:East Shop \(Open\)\r\n/);
+    assert.match(unfolded, /SUMMARY:East Cafe \(Open\)\r\n/);
+    assert.match(unfolded, /SUMMARY:West Bakery \(Open\)\r\n/);
+    assert.match(unfolded, /Canada statutory holidays/);
+    for (const line of bundleIcs.split("\r\n")) {
+        assert.ok(Buffer.byteLength(line) <= 75, `line too long: ${line}`);
+    }
 });
 
 test("extension and cloudflare copies of hourscal.js match functions copy", () => {

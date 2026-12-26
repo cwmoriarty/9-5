@@ -5,11 +5,14 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#f5f0e6" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#151412" media="(prefers-color-scheme: dark)">
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-eval' 'wasm-unsafe-eval' blob: https://cdn.apple-mapkit.com https://*.apple-mapkit.com https://maps.googleapis.com https://unpkg.com/leaflet@1.9.4/ https://static.cloudflareinsights.com; style-src 'self' 'unsafe-inline' https://cdn.apple-mapkit.com https://*.apple-mapkit.com https://fonts.googleapis.com https://unpkg.com/leaflet@1.9.4/; img-src 'self' data: blob: https://*.apple-mapkit.com https://*.ls.apple.com https://*.googleapis.com https://*.gstatic.com https://*.google.com https://*.googleusercontent.com https://tile.openstreetmap.org https://unpkg.com/leaflet@1.9.4/; font-src 'self' https://fonts.gstatic.com https://*.apple-mapkit.com; connect-src 'self' blob: https://*.apple-mapkit.com https://*.ls.apple.com https://*.googleapis.com https://*.gstatic.com https://*.google.com https://nominatim.openstreetmap.org https://overpass-api.de https://overpass.kumi.systems https://9-5.app https://hours-calendar-516220.web.app https://cloudflareinsights.com; worker-src 'self' blob: https://*.apple-mapkit.com; frame-src https://*.apple-mapkit.com; object-src 'none'; base-uri 'self'; form-action 'none'">
   <link rel="preconnect" href="https://cdn.apple-mapkit.com" crossorigin>
   <link rel="preload" href="https://cdn.apple-mapkit.com/mk/5.x.x/mapkit.core.js" as="script" crossorigin>
-  <link rel="modulepreload" href="./preview.mjs?v=3">
-  <link rel="modulepreload" href="./osm-hours.mjs?v=3">
+  <link rel="modulepreload" href="./preview.mjs?v=5">
+  <link rel="modulepreload" href="./osm-hours.mjs?v=5">
+  <link rel="manifest" href="./manifest.webmanifest">
   <link rel="icon" href="./favicon.svg" type="image/svg+xml">
   <link rel="icon" href="./favicon.ico" sizes="32x32">
   <link rel="apple-touch-icon" href="./apple-touch-icon.png">
@@ -26,10 +29,10 @@
   <meta name="twitter:title" content="9–5 — Opening Hours Calendar">
   <meta name="twitter:description" content="Add opening hours for any place to Apple Calendar or Google Calendar as Free weekly events.">
   <meta name="twitter:image" content="https://9-5.app/og-card.png">
-  <link rel="stylesheet" href="./app.css?v=4">
+  <link rel="stylesheet" href="./app.css?v=5">
   <!-- config.js is generated at deploy time (scripts/write-config.mjs) and is not in git. -->
   <script defer src="./config.js"></script>
-  <script defer src="./hourscal.js?v=3"></script>
+  <script defer src="./hourscal.js?v=5"></script>
 </head>
 
 <body>
@@ -123,8 +126,11 @@
               <span>Holidays</span>
               <select id="optHolidays" class="cal-select">
                 <option value="">Regular hours</option>
-                <option value="major">Skip 6 major US holidays</option>
-                <option value="us">Skip 11 US federal holidays</option>
+                <option value="major">US major (6)</option>
+                <option value="us">US federal (11)</option>
+                <option value="ca">Canada</option>
+                <option value="uk">UK bank holidays</option>
+                <option value="eu">EU public holidays</option>
               </select>
             </label>
           </div>
@@ -150,6 +156,8 @@
       </div>
 
       <div class="secondary-links">
+        <button type="button" id="bundleAddBtn" class="text-action">Add to bundle</button>
+        <span aria-hidden="true">·</span>
         <button type="button" id="shareLinkBtn" class="text-action">Share link</button>
         <span aria-hidden="true">·</span>
         <button type="button" id="showUrlAction" class="text-action" hidden>Copy webcal URL</button>
@@ -158,11 +166,25 @@
         <span aria-hidden="true">·</span>
         <a id="mapsLink" href="" target="_blank" rel="noopener">Open in Google Maps</a>
       </div>
+
+      <section id="bundleBar" class="bundle-bar" aria-label="Bundled places" hidden>
+        <div class="bundle-head">
+          <span id="bundleTitle" class="bundle-title">Bundle</span>
+          <div class="bundle-actions">
+            <a id="bundleAppleBtn" class="bundle-btn bundle-btn-primary" href="">Apple Calendar</a>
+            <a id="bundleGoogleBtn" class="bundle-btn" href="" target="_blank" rel="noopener">Google Calendar</a>
+            <button type="button" id="bundleShareBtn" class="bundle-btn">Share</button>
+            <button type="button" id="bundleClearBtn" class="bundle-btn bundle-btn-quiet">Clear</button>
+          </div>
+        </div>
+        <ul id="bundleList" class="bundle-list"></ul>
+      </section>
+
       <p id="feedHint" class="feed-hint"></p>
       <p id="actionNote" class="place-subline action-note" role="status"></p>
 
       <footer class="libleft">
-        <div>👨‍💻 <a href="https://cwmoriarty.com">cwmoriarty.com</a></div>
+        <div>👨‍💻 <a href="https://cwmoriarty.com">cwmoriarty.com</a> <span aria-hidden="true">·</span> <a href="https://cwmoriarty.com/privacy/" target="_blank" rel="noopener">Privacy</a></div>
       </footer>
     </main>
 
@@ -221,7 +243,7 @@
     </div>
   </div>
 
-  <script type="module" src="./app.mjs?v=3"></script>
+  <script type="module" src="./app.mjs?v=5"></script>
 </body>
 
 </html>

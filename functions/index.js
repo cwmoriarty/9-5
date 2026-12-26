@@ -27,6 +27,7 @@ const HERE_API_KEY = defineSecret("HERE_API_KEY");
 const FETCH_TIMEOUT_MS = 7500;
 const RESOLVE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const DETAILS_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const GOOGLE_DETAILS_TTL_MS = 10 * 60 * 1000; // Short transient memory cache only (Google Maps Platform ToS §3.2.3(b))
 const PLACE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const GOOGLE_ID_RE = /^[A-Za-z0-9_-]{10,300}$/;
 const HERE_ID_RE = /^here:[A-Za-z0-9:_-]{8,240}$/;
@@ -146,7 +147,10 @@ async function raceOverpass(query, timeoutMs) {
             try {
                 const res = await fetch(endpoint, {
                     method: "POST",
-                    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+                    headers: {
+                        "Content-Type": "application/x-www-form-urlencoded",
+                        "User-Agent": "9-5.app/1.0 (+https://9-5.app)",
+                    },
                     body,
                     signal: ctrl.signal,
                 });
@@ -444,8 +448,15 @@ function resolvePlaceIdCached({ q, name = "", lat = NaN, lng = NaN }) {
     });
 }
 
+function sourceForPlaceId(id) {
+    if (OSM_ID_RE.test(id || "")) return "osm";
+    if (HERE_ID_RE.test(id || "")) return "here";
+    if (GOOGLE_ID_RE.test(id || "")) return "google";
+    return "";
+}
+
 function getGoogleDetails(placeId) {
-    return getOrFetch(detailsCache, inFlightDetails, placeId, DETAILS_TTL_MS, async () => {
+    return getOrFetch(detailsCache, inFlightDetails, placeId, GOOGLE_DETAILS_TTL_MS, async () => {
         if (!googleDailyBudget.consume()) {
             const err = new Error("Daily Google Place Details cap reached");
             err.status = 429;
@@ -553,7 +564,33 @@ function sitePlaceUrl(name, placeId) {
 
 function normalizeHolidaysParam(val) {
     const v = String(val || "").trim().toLowerCase();
-    return v === "major" || v === "us" || v === "none" ? v : "";
+    return v === "none" || HC.isHolidayMode(v) ? v : "";
+}
+
+function parseBundleIds(raw) {
+    const parts = String(raw || "").split(",").map((s) => s.trim()).filter(Boolean);
+    const seen = new Set();
+    const out = [];
+    for (const id of parts) {
+        if (!isValidFeedId(id) || seen.has(id)) continue;
+        seen.add(id);
+        out.push(id);
+        if (out.length >= 8) break;
+    }
+    return out;
+}
+
+async function fetchPlaceModelById(rawId, fallbackTz = "UTC") {
+    if (OSM_ID_RE.test(rawId)) {
+        return getOsmDetailsById(rawId, fallbackTz);
+    }
+    if (HERE_ID_RE.test(rawId)) {
+        return getHereDetailsById(rawId);
+    }
+    if (GOOGLE_ID_RE.test(rawId)) {
+        return googlePlaceToWaterfallModel(await getGoogleDetails(rawId));
+    }
+    return null;
 }
 
 function modelToIcs(model, { now = new Date(), holidays = "" } = {}) {
@@ -701,8 +738,13 @@ exports.hours = onRequest(
                     send(res, 404, "application/json", { error: "Place not found" });
                     return;
                 }
-                // Cache 30 days at Cloudflare edge / KV, 24h in browser
-                send(res, 200, "application/json", result, "public, max-age=86400, s-maxage=2592000");
+                const source = sourceForPlaceId(result.placeId);
+                if (source) res.setHeader("X-Hours-Source", source);
+                // Respect Google Maps Platform ToS §3.2.3(b): do not persistently cache Google Places hours.
+                const cacheHdr = source === "google"
+                    ? "public, max-age=300"
+                    : "public, max-age=86400, s-maxage=2592000";
+                send(res, 200, "application/json", result, cacheHdr);
                 return;
             }
 
@@ -728,6 +770,59 @@ exports.hours = onRequest(
                 return;
             }
 
+            if (path === "/bundle.ics") {
+                if (!icsLimiter.allow(ip)) {
+                    res.setHeader("Retry-After", "60");
+                    send(res, 429, "text/plain; charset=utf-8", "Too Many Requests");
+                    return;
+                }
+                const ids = parseBundleIds(req.query.ids);
+                if (ids.length === 0) {
+                    send(res, 400, "text/plain; charset=utf-8", "Missing valid place ids");
+                    return;
+                }
+                const holidays = normalizeHolidaysParam(req.query.holidays);
+                const tz = HC.clean(req.query.tz).slice(0, 64);
+                const fallbackTz = HC.isValidTimeZone(tz) ? tz : "UTC";
+                const bundleName = HC.clean(req.query.name).slice(0, 120);
+                const settled = await Promise.allSettled(ids.map((id) => fetchPlaceModelById(id, fallbackTz)));
+                const models = settled
+                    .filter((r) => r.status === "fulfilled" && r.value)
+                    .map((r) => r.value);
+                if (models.length === 0) {
+                    send(res, 404, "text/plain; charset=utf-8", "No places found");
+                    return;
+                }
+                const hasGoogle = ids.some((id) => sourceForPlaceId(id) === "google");
+                if (hasGoogle) res.setHeader("X-Hours-Source", "google");
+                const feedQs = new URLSearchParams({ ids: ids.join(",") });
+                if (holidays) feedQs.set("holidays", holidays);
+                if (fallbackTz !== "UTC") feedQs.set("tz", fallbackTz);
+                if (bundleName) feedQs.set("name", bundleName);
+                const ics = HC.buildBundleIcs({
+                    name: bundleName,
+                    places: models.map((m) => ({
+                        name: m.name,
+                        address: m.address,
+                        url: m.url,
+                        siteUrl: sitePlaceUrl(m.name, m.id || m.placeId || ""),
+                        lat: m.lat,
+                        lng: m.lng,
+                        days: m.days,
+                        timeZone: HC.isValidTimeZone(m.timeZone) ? m.timeZone : HC.offsetToTimeZone(m.utcOffsetMinutes),
+                        key: m.id || m.placeId || m.name,
+                        publicHoliday: m.publicHoliday,
+                    })),
+                    timeZone: fallbackTz,
+                    siteUrl: `https://9-5.app/?bundle=${encodeURIComponent(ids.join(","))}`,
+                    feedUrl: `https://9-5.app/hours/bundle.ics?${feedQs.toString()}`,
+                    refresh: "PT12H",
+                    holidays,
+                });
+                send(res, 200, "text/calendar; charset=utf-8", ics, hasGoogle ? "public, max-age=300" : "public, max-age=3600, s-maxage=604800");
+                return;
+            }
+
             const m = /^\/([^/]+)\.ics$/.exec(path);
             if (m) {
                 let rawId;
@@ -749,17 +844,20 @@ exports.hours = onRequest(
                         send(res, 404, "text/plain; charset=utf-8", "Place not found");
                         return;
                     }
+                    res.setHeader("X-Hours-Source", "osm");
                     send(res, 200, "text/calendar; charset=utf-8", modelToIcs(osmModel, { holidays }), "public, max-age=3600, s-maxage=604800");
                     return;
                 }
                 if (HERE_ID_RE.test(rawId)) {
                     const hereModel = await getHereDetailsById(rawId);
+                    res.setHeader("X-Hours-Source", "here");
                     send(res, 200, "text/calendar; charset=utf-8", modelToIcs(hereModel, { holidays }), "public, max-age=3600, s-maxage=604800");
                     return;
                 }
                 if (GOOGLE_ID_RE.test(rawId)) {
                     const ics = detailsToIcs(await getGoogleDetails(rawId), new Date(), holidays);
-                    send(res, 200, "text/calendar; charset=utf-8", ics, "public, max-age=3600, s-maxage=604800");
+                    res.setHeader("X-Hours-Source", "google");
+                    send(res, 200, "text/calendar; charset=utf-8", ics, "public, max-age=300");
                     return;
                 }
             }
@@ -778,4 +876,4 @@ exports.hours = onRequest(
     },
 );
 
-exports._test = { detailsToIcs, nameMatches, hereTitleMatchesQuery, parseLatLng, isValidFeedId, clientIp, ALLOWED_RESOLVE_ORIGINS: ALLOWED_ORIGINS };
+exports._test = { detailsToIcs, nameMatches, hereTitleMatchesQuery, parseLatLng, isValidFeedId, parseBundleIds, sourceForPlaceId, clientIp, ALLOWED_RESOLVE_ORIGINS: ALLOWED_ORIGINS };

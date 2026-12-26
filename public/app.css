@@ -964,6 +964,136 @@ a {
   line-height: 1.45;
 }
 
+/* Multi-place bundle ledger (hidden when empty) */
+.bundle-bar {
+  margin: 0.875rem auto 0;
+  max-width: 42rem;
+  padding: 0.625rem 0.75rem;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-inline-start: 3px solid var(--accent);
+  border-radius: 6px;
+  text-align: left;
+}
+
+.bundle-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-bottom: 0.5rem;
+}
+
+.bundle-title {
+  font-family: var(--font-serif);
+  font-size: 0.9375rem;
+  font-weight: 500;
+  color: var(--text);
+}
+
+.bundle-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.375rem;
+}
+
+.bundle-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-block-size: 1.875rem;
+  padding: 0.1875rem 0.625rem;
+  font-family: inherit;
+  font-size: 0.75rem;
+  font-weight: 500;
+  text-decoration: none;
+  border-radius: 4px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--text);
+  cursor: pointer;
+  transition: background-color 140ms var(--ease), border-color 140ms var(--ease);
+}
+
+.bundle-btn:hover {
+  background: var(--raised);
+  border-color: var(--accent);
+}
+
+.bundle-btn-primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--on-accent);
+}
+
+.bundle-btn-primary:hover {
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
+}
+
+.bundle-btn-quiet {
+  border-color: transparent;
+  background: transparent;
+  color: var(--text-muted);
+}
+
+.bundle-btn-quiet:hover {
+  background: var(--raised);
+  color: var(--stamp-red);
+}
+
+.bundle-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.375rem;
+}
+
+.bundle-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  max-width: 100%;
+  background: var(--toolbar);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  font-size: 0.75rem;
+}
+
+.bundle-chip-name {
+  background: none;
+  border: 0;
+  padding: 0.25rem 0.125rem 0.25rem 0.5rem;
+  font: inherit;
+  color: var(--text);
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 14rem;
+}
+
+.bundle-chip-name:hover {
+  color: var(--accent);
+}
+
+.bundle-chip-remove {
+  background: none;
+  border: 0;
+  padding: 0.25rem 0.4375rem 0.25rem 0.25rem;
+  font: inherit;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.bundle-chip-remove:hover {
+  color: var(--stamp-red);
+}
+
 .libleft {
   font-size: 0.875rem;
   margin-top: 1.75rem;

@@ -22,8 +22,25 @@ const GOOGLE_ID_RE = /^[A-Za-z0-9_-]{10,300}$/;
 const HERE_ID_RE = /^here:[A-Za-z0-9:_-]{8,240}$/;
 const OSM_ID_RE = /^osm-(?:node|way|relation)-\d{1,18}$/;
 const SAFE_TZ_RE = /^[A-Za-z0-9_+-]+(?:\/[A-Za-z0-9_+-]+)*$/;
-const STATIC_ASSET_RE = /^\/(?:(?:app|sunblock)\.css|(?:app|preview|osm-hours)\.mjs|(?:hourscal|config)\.js|favicon\.(?:svg|ico)|apple-touch-icon\.png|og-card\.png)$/;
-const STATIC_CACHE_VER = "s4";
+const STATIC_ASSET_RE = /^\/(?:(?:app|sunblock)\.css|(?:app|preview|osm-hours)\.mjs|(?:hourscal|config)\.js|manifest\.webmanifest|favicon\.(?:svg|ico)|apple-touch-icon\.png|icon-(?:192|512)\.png|og-card\.png)$/;
+const STATIC_CACHE_VER = "s5";
+
+function parseBundleIds(raw) {
+    const parts = String(raw || "").split(",").map((s) => s.trim()).filter(Boolean);
+    const seen = new Set();
+    const out = [];
+    for (const id of parts) {
+        if (!isValidFeedId(id) || seen.has(id)) continue;
+        seen.add(id);
+        out.push(id);
+        if (out.length >= 8) break;
+    }
+    return out;
+}
+
+function isGooglePlaceId(id) {
+    return Boolean(id) && !OSM_ID_RE.test(id) && !HERE_ID_RE.test(id) && GOOGLE_ID_RE.test(id);
+}
 
 function baseHeaders(contentType, cacheControl) {
     return new Headers({
@@ -71,12 +88,19 @@ function parseCoord(raw) {
 function canonicalizeQuery(path, searchParams, isIcs) {
     const out = new URLSearchParams();
     if (isIcs) {
-        if (OSM_ICS_PATH_RE.test(path)) {
+        if (path === "/hours/bundle.ics") {
+            const ids = parseBundleIds(searchParams.get("ids")).sort();
+            if (ids.length) out.set("ids", ids.join(","));
+            const tz = normText(searchParams.get("tz"), 64, false);
+            if (tz && SAFE_TZ_RE.test(tz)) out.set("tz", tz);
+            const name = normText(searchParams.get("name"), 120, false);
+            if (name) out.set("name", name);
+        } else if (OSM_ICS_PATH_RE.test(path)) {
             const tz = normText(searchParams.get("tz"), 64, false);
             if (tz && SAFE_TZ_RE.test(tz)) out.set("tz", tz);
         }
         const hol = normText(searchParams.get("holidays"), 16, true);
-        if (hol === "major" || hol === "us" || hol === "none") out.set("holidays", hol);
+        if (hol === "none" || HC.isHolidayMode(hol)) out.set("holidays", hol);
     } else if (path === "/hours/place") {
         const placeId = normText(searchParams.get("placeId"), 300, false);
         if (placeId) {
@@ -155,7 +179,7 @@ function buildEdgeIcsFromPlace(place, rawId, searchParams) {
             ? place.timeZone
             : HC.offsetToTimeZone(place.utcOffsetMinutes));
     const holRaw = normText(searchParams.get("holidays"), 16, true);
-    const holidays = holRaw === "major" || holRaw === "us" || holRaw === "none" ? holRaw : "";
+    const holidays = holRaw === "none" || HC.isHolidayMode(holRaw) ? holRaw : "";
     const feedQs = new URLSearchParams();
     if (isOsm && timeZone && timeZone !== "UTC") feedQs.set("tz", timeZone);
     if (holidays) feedQs.set("holidays", holidays);
@@ -284,8 +308,17 @@ export default {
             }
 
             // Reject invalid API queries at the edge before burning KV reads or Cloud Function invocations.
+            const isBundleIcs = path === "/hours/bundle.ics";
             let rawIcsId = "";
-            if (isIcs) {
+            let bundleIds = [];
+            if (isBundleIcs) {
+                bundleIds = parseBundleIds(url.searchParams.get("ids"));
+                if (bundleIds.length === 0) {
+                    const errH = baseHeaders("text/plain; charset=utf-8", "no-store");
+                    applyApiCors(request, errH, true);
+                    return new Response("Missing valid place ids", { status: 400, headers: errH });
+                }
+            } else if (isIcs) {
                 const m = /^\/hours\/([^/]+)\.ics$/.exec(path);
                 if (m) {
                     try { rawIcsId = decodeURIComponent(m[1]); } catch { rawIcsId = ""; }
@@ -341,7 +374,7 @@ export default {
                     try {
                         const parsed = JSON.parse(kvVal);
                         const pid = parsed?.placeId;
-                        if (pid && isValidFeedId(pid)) {
+                        if (pid && isValidFeedId(pid) && !isGooglePlaceId(pid)) {
                             const ttl = kvTtlForResponse(false, path, kvVal);
                             ctx.waitUntil(env.HOURS_KV.put("p8:" + pid, kvVal, { expirationTtl: ttl }));
                         }
@@ -354,7 +387,57 @@ export default {
 
             // Fast path: synthesize .ics directly at the Cloudflare Edge from cached place JSON (`p8:<id>`)
             // in <1ms without waking Firebase Cloud Functions or repeating upstream HERE/OSM lookups.
-            if (isIcs && rawIcsId) {
+            if (isBundleIcs && bundleIds.length > 0 && !bundleIds.some(isGooglePlaceId)) {
+                const rawPlaces = await Promise.all(bundleIds.map((id) => env.HOURS_KV.get("p8:" + id)));
+                if (rawPlaces.every(Boolean)) {
+                    try {
+                        const tzParam = normText(url.searchParams.get("tz"), 64, false);
+                        const fallbackTz = HC.isValidTimeZone(tzParam) ? tzParam : "UTC";
+                        const holRaw = normText(url.searchParams.get("holidays"), 16, true);
+                        const holidays = holRaw === "none" || HC.isHolidayMode(holRaw) ? holRaw : "";
+                        const bundleName = normText(url.searchParams.get("name"), 120, false);
+                        const parsedPlaces = rawPlaces.map((raw, i) => {
+                            const p = JSON.parse(raw);
+                            const id = bundleIds[i];
+                            const tz = HC.isValidTimeZone(p.timeZone)
+                                ? p.timeZone
+                                : (OSM_ID_RE.test(id) ? fallbackTz : HC.offsetToTimeZone(p.utcOffsetMinutes));
+                            return {
+                                name: p.name,
+                                address: p.address,
+                                url: p.url,
+                                siteUrl: sitePlaceUrl(p.name, id),
+                                lat: p.lat,
+                                lng: p.lng,
+                                days: Array.isArray(p.days) ? p.days.map((r) => (r == null ? undefined : r)) : new Array(7).fill(undefined),
+                                timeZone: tz,
+                                key: id,
+                                publicHoliday: p.publicHoliday,
+                            };
+                        });
+                        const ics = HC.buildBundleIcs({
+                            name: bundleName,
+                            places: parsedPlaces,
+                            timeZone: fallbackTz,
+                            siteUrl: `https://9-5.app/?bundle=${encodeURIComponent(bundleIds.join(","))}`,
+                            feedUrl: `https://9-5.app${path}${canonicalSearch}`,
+                            refresh: "PT12H",
+                            holidays,
+                        });
+                        if (ics) {
+                            ctx.waitUntil(env.HOURS_KV.put(kvKey, ics, { expirationTtl: 7 * 86400 }));
+                            const storeRes = new Response(ics, {
+                                status: 200,
+                                headers: { "Content-Type": checkHeaders.get("Content-Type"), "Cache-Control": "public, max-age=86400" },
+                            });
+                            ctx.waitUntil(edgeCache.put(cacheKey, storeRes));
+                            const h = new Headers(checkHeaders);
+                            h.set("X-Hours-Cache", "EDGE-GEN");
+                            return new Response(isHead ? null : ics, { status: 200, headers: h });
+                        }
+                    } catch { /* fall through to origin */ }
+                }
+            } else if (isIcs && rawIcsId && !isGooglePlaceId(rawIcsId)) {
                 const placeJson = await env.HOURS_KV.get("p8:" + rawIcsId);
                 if (placeJson) {
                     try {
@@ -387,34 +470,39 @@ export default {
             });
             if (upstreamRes.status === 200) {
                 const bodyText = await upstreamRes.text();
-                const ttl = kvTtlForResponse(isIcs, path, bodyText);
-                ctx.waitUntil(env.HOURS_KV.put(kvKey, bodyText, { expirationTtl: ttl }));
-                const storeRes = new Response(bodyText, {
-                    status: 200,
-                    headers: { "Content-Type": checkHeaders.get("Content-Type"), "Cache-Control": "public, max-age=86400" },
-                });
-                ctx.waitUntil(edgeCache.put(cacheKey, storeRes));
+                const hoursSource = (upstreamRes.headers.get("X-Hours-Source") || "").toLowerCase();
+                const isGoogleContent = path !== "/hours/resolve" && hoursSource === "google";
+                if (!isGoogleContent) {
+                    const ttl = kvTtlForResponse(isIcs, path, bodyText);
+                    ctx.waitUntil(env.HOURS_KV.put(kvKey, bodyText, { expirationTtl: ttl }));
+                    const storeRes = new Response(bodyText, {
+                        status: 200,
+                        headers: { "Content-Type": checkHeaders.get("Content-Type"), "Cache-Control": "public, max-age=86400" },
+                    });
+                    ctx.waitUntil(edgeCache.put(cacheKey, storeRes));
 
-                // Dual-write by placeId so shared URLs (`?place=<id>`) and edge `.ics` generation hit KV instantly.
-                if (path === "/hours/place") {
-                    try {
-                        const parsed = JSON.parse(bodyText);
-                        const pid = parsed?.placeId;
-                        if (pid && isValidFeedId(pid)) {
-                            ctx.waitUntil(env.HOURS_KV.put("p8:" + pid, bodyText, { expirationTtl: ttl }));
-                            const pidCanonical = `/hours/place?placeId=${encodeURIComponent(pid)}`;
-                            if (path + canonicalSearch !== pidCanonical) {
-                                ctx.waitUntil((async () => {
-                                    const pidKvKey = "v8:" + await sha256Hex(pidCanonical);
-                                    await env.HOURS_KV.put(pidKvKey, bodyText, { expirationTtl: ttl });
-                                })());
+                    // Dual-write OSM/HERE placeId JSON so shared URLs (`?place=<id>`) and edge `.ics` generation hit KV instantly.
+                    if (path === "/hours/place") {
+                        try {
+                            const parsed = JSON.parse(bodyText);
+                            const pid = parsed?.placeId;
+                            if (pid && isValidFeedId(pid) && !isGooglePlaceId(pid)) {
+                                ctx.waitUntil(env.HOURS_KV.put("p8:" + pid, bodyText, { expirationTtl: ttl }));
+                                const pidCanonical = `/hours/place?placeId=${encodeURIComponent(pid)}`;
+                                if (path + canonicalSearch !== pidCanonical) {
+                                    ctx.waitUntil((async () => {
+                                        const pidKvKey = "v8:" + await sha256Hex(pidCanonical);
+                                        await env.HOURS_KV.put(pidKvKey, bodyText, { expirationTtl: ttl });
+                                    })());
+                                }
                             }
-                        }
-                    } catch { /* ignore */ }
+                        } catch { /* ignore */ }
+                    }
                 }
 
                 const h = new Headers(checkHeaders);
-                h.set("X-Hours-Cache", "MISS");
+                if (isGoogleContent) h.set("Cache-Control", "public, max-age=300");
+                h.set("X-Hours-Cache", isGoogleContent ? "BYPASS" : "MISS");
                 return new Response(isHead ? null : bodyText, { status: 200, headers: h });
             }
             const errHeaders = new Headers(upstreamRes.headers);
@@ -481,8 +569,32 @@ export default {
             outHeaders.set("Strict-Transport-Security", "max-age=31536000; includeSubDomains; preload");
             outHeaders.set("X-Hours-Cache", cacheState);
 
+            const qBundle = parseBundleIds(url.searchParams.get("bundle"));
             const qName = normText(url.searchParams.get("name"), 140, false);
             const qPlace = normText(url.searchParams.get("place"), 300, false);
+            if (qBundle.length >= 2) {
+                const names = [];
+                if (env.HOURS_KV) {
+                    const raws = await Promise.all(qBundle.map((id) => env.HOURS_KV.get("p8:" + id)));
+                    for (const raw of raws) {
+                        if (!raw) continue;
+                        try {
+                            const p = JSON.parse(raw);
+                            if (p?.name) names.push(HC.clean(p.name));
+                        } catch { /* ignore */ }
+                    }
+                }
+                const title = `Opening Hours Bundle (${qBundle.length} places) — 9–5`;
+                const description = names.length
+                    ? `${names.join(", ")} — Add all opening hours to Apple Calendar or Google Calendar as Free weekly events.`
+                    : `Subscribe to opening hours for ${qBundle.length} places in Apple Calendar or Google Calendar without blocking your schedule.`;
+                const rewritten = rewriteShareMeta(new Response(htmlRes.body, { status: 200, headers: outHeaders }), {
+                    title,
+                    description: description.slice(0, 240),
+                    pageUrl: `https://9-5.app/?bundle=${encodeURIComponent(qBundle.join(","))}`,
+                });
+                return isHead ? new Response(null, { status: 200, headers: outHeaders }) : rewritten;
+            }
             if (qName || (qPlace && isValidFeedId(qPlace))) {
                 let place = null;
                 if (qPlace && isValidFeedId(qPlace) && env.HOURS_KV) {

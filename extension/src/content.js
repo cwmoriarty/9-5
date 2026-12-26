@@ -215,7 +215,7 @@
         if (!res.ok) throw new Error(`Lookup failed (HTTP ${res.status})`);
         const { placeId } = await res.json();
         if (!placeId || !PLACE_ID_RE.test(placeId)) throw new Error("Place not found");
-        const qs = holidays === "major" || holidays === "us" ? `?holidays=${holidays}` : "";
+        const qs = HC.isHolidayMode(holidays) ? `?holidays=${holidays}` : "";
         const https = `${base}/hours/${encodeURIComponent(placeId)}.ics${qs}`;
         return { https, webcal: https.replace(/^https:/, "webcal:") };
     }
@@ -333,8 +333,11 @@
             el("datalist", { id: "hourscal-tz-list" }, ...zones.map((z) => el("option", { value: z }))));
         const holidaySelect = el("select", { id: "hourscal-holidays" },
             el("option", { value: "" }, "Regular weekly hours"),
-            el("option", { value: "major" }, "Skip 6 major US holidays"),
-            el("option", { value: "us" }, "Skip 11 US federal holidays"));
+            el("option", { value: "major" }, "US major (6)"),
+            el("option", { value: "us" }, "US federal (11)"),
+            el("option", { value: "ca" }, "Canada"),
+            el("option", { value: "uk" }, "UK bank holidays"),
+            el("option", { value: "eu" }, "EU public holidays"));
         const holidayField = el("div", {},
             el("label", { for: "hourscal-holidays" }, "Holidays"),
             holidaySelect);

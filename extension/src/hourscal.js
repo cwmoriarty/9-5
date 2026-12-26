@@ -558,37 +558,184 @@
         return { y: year, m: month, d: day, dow, key: dateKey(year, month, day), name, major };
     }
 
-    /** US federal holidays for a calendar year (cached). mode: "major" (6) or "us" (all 11). */
-    function usHolidaysForYear(year, mode = "us") {
+    const HOLIDAY_MODES = new Set(["major", "us", "ca", "uk", "eu"]);
+
+    function isHolidayMode(mode) {
+        return HOLIDAY_MODES.has(mode);
+    }
+
+    /** Anonymous Gregorian algorithm for Easter Sunday (1-based month). */
+    function easterSunday(year) {
+        const a = year % 19;
+        const b = Math.floor(year / 100);
+        const c = year % 100;
+        const d = Math.floor(b / 4);
+        const e = b % 4;
+        const f = Math.floor((b + 8) / 25);
+        const g = Math.floor((b - f + 1) / 3);
+        const h = (19 * a + b - d - g + 15) % 30;
+        const i = Math.floor(c / 4);
+        const k = c % 4;
+        const l = (32 + 2 * e + 2 * i - h - k) % 7;
+        const m = Math.floor((a + 11 * h + 22 * l) / 451);
+        const month = Math.floor((h + l - 7 * m + 114) / 31);
+        const day = ((h + l - 7 * m + 114) % 31) + 1;
+        return { y: year, m: month, d: day };
+    }
+
+    function shiftHolidayDate(base, offsetDays, name, major = true) {
+        const dt = new Date(Date.UTC(base.y, base.m - 1, base.d + offsetDays));
+        const y = dt.getUTCFullYear();
+        const m = dt.getUTCMonth() + 1;
+        const d = dt.getUTCDate();
+        return { y, m, d, dow: dt.getUTCDay(), key: dateKey(y, m, d), name, major };
+    }
+
+    /** Push a fixed-date holiday plus its Friday/Monday US federal observed day if it falls on a weekend. */
+    function fixedUsWithObserved(list, year, month, day, name, major) {
+        const literal = fixedHoliday(year, month, day, name, major);
+        list.push(literal);
+        if (literal.dow === 6) {
+            const obs = shiftHolidayDate(literal, -1, `${name} (Observed)`, major);
+            if (obs.y === year) list.push(obs);
+        } else if (literal.dow === 0) {
+            const obs = shiftHolidayDate(literal, 1, `${name} (Observed)`, major);
+            if (obs.y === year) list.push(obs);
+        }
+    }
+
+    /** Push a UK fixed holiday plus substitute weekday(s) when it lands on a weekend. */
+    function addUkSubstitute(list, year, month, day, name, takenKeys) {
+        const literal = fixedHoliday(year, month, day, name, true);
+        list.push(literal);
+        takenKeys.add(literal.key);
+        if (literal.dow === 6 || literal.dow === 0) {
+            let offset = literal.dow === 6 ? 2 : 1;
+            let cand = shiftHolidayDate(literal, offset, `${name} (Substitute)`, true);
+            while (takenKeys.has(cand.key) || cand.dow === 6 || cand.dow === 0) {
+                offset += 1;
+                cand = shiftHolidayDate(literal, offset, `${name} (Substitute)`, true);
+            }
+            if (cand.y === year) {
+                list.push(cand);
+                takenKeys.add(cand.key);
+            }
+        }
+    }
+
+    /** Last Monday strictly before May 25 (Canada Victoria Day). */
+    function victoriaDay(year) {
+        const dt = new Date(Date.UTC(year, 4, 24));
+        const dow = dt.getUTCDay();
+        const d = 24 - ((dow - 1 + 7) % 7);
+        return { y: year, m: 5, d, dow: 1, key: dateKey(year, 5, d), name: "Victoria Day", major: true };
+    }
+
+    /** Deduplicate holidays by date key (keeping the first entry if two coincide) and sort chronologically. */
+    function finalizeHolidayList(raw) {
+        const seen = new Set();
+        const out = [];
+        for (const h of raw) {
+            if (seen.has(h.key)) continue;
+            seen.add(h.key);
+            out.push(h);
+        }
+        return out.sort((a, b) => a.key.localeCompare(b.key));
+    }
+
+    /** Holidays for a calendar year (cached). mode: "major" | "us" | "ca" | "uk" | "eu". */
+    function holidaysForYear(year, mode = "us") {
+        if (!isHolidayMode(mode)) return [];
         const cacheKey = `${year}|${mode}`;
         const hit = holidayYearCache.get(cacheKey);
         if (hit) return hit;
-        const all = [
+
+        const list = [];
+        if (mode === "major" || mode === "us") {
+            fixedUsWithObserved(list, year, 1, 1, "New Year's Day", true);
+            // If next year's Jan 1 is a Saturday, Dec 31 of `year` is the federal observed New Year's Day.
+            if (new Date(Date.UTC(year + 1, 0, 1)).getUTCDay() === 6) {
+                list.push(fixedHoliday(year, 12, 31, "New Year's Day (Observed)", true));
+            }
+            list.push(
+                { ...nthWeekdayOfMonth(year, 1, 1, 3), name: "Martin Luther King Jr. Day", major: false },
+                { ...nthWeekdayOfMonth(year, 2, 1, 3), name: "Presidents' Day", major: false },
+                { ...nthWeekdayOfMonth(year, 5, 1, -1), name: "Memorial Day", major: true },
+            );
+            fixedUsWithObserved(list, year, 6, 19, "Juneteenth", false);
+            fixedUsWithObserved(list, year, 7, 4, "Independence Day", true);
+            list.push(
+                { ...nthWeekdayOfMonth(year, 9, 1, 1), name: "Labor Day", major: true },
+                { ...nthWeekdayOfMonth(year, 10, 1, 2), name: "Columbus Day", major: false },
+            );
+            fixedUsWithObserved(list, year, 11, 11, "Veterans Day", false);
+            list.push({ ...nthWeekdayOfMonth(year, 11, 4, 4), name: "Thanksgiving Day", major: true });
+            fixedUsWithObserved(list, year, 12, 25, "Christmas Day", true);
+            const filtered = mode === "major" ? list.filter((h) => h.major) : list;
+            return cachePut(holidayYearCache, cacheKey, finalizeHolidayList(filtered));
+        }
+
+        const easter = easterSunday(year);
+        if (mode === "ca") {
+            list.push(
+                fixedHoliday(year, 1, 1, "New Year's Day", true),
+                shiftHolidayDate(easter, -2, "Good Friday", true),
+                victoriaDay(year),
+                fixedHoliday(year, 7, 1, "Canada Day", true),
+                { ...nthWeekdayOfMonth(year, 9, 1, 1), name: "Labour Day", major: true },
+                fixedHoliday(year, 9, 30, "Truth & Reconciliation Day", true),
+                { ...nthWeekdayOfMonth(year, 10, 1, 2), name: "Thanksgiving", major: true },
+                fixedHoliday(year, 11, 11, "Remembrance Day", true),
+                fixedHoliday(year, 12, 25, "Christmas Day", true),
+            );
+            return cachePut(holidayYearCache, cacheKey, finalizeHolidayList(list));
+        }
+
+        if (mode === "uk") {
+            const taken = new Set();
+            addUkSubstitute(list, year, 1, 1, "New Year's Day", taken);
+            const gf = shiftHolidayDate(easter, -2, "Good Friday", true);
+            const em = shiftHolidayDate(easter, 1, "Easter Monday", true);
+            list.push(
+                gf,
+                em,
+                { ...nthWeekdayOfMonth(year, 5, 1, 1), name: "Early May Bank Holiday", major: true },
+                { ...nthWeekdayOfMonth(year, 5, 1, -1), name: "Spring Bank Holiday", major: true },
+                { ...nthWeekdayOfMonth(year, 8, 1, -1), name: "Summer Bank Holiday", major: true },
+            );
+            addUkSubstitute(list, year, 12, 25, "Christmas Day", taken);
+            addUkSubstitute(list, year, 12, 26, "Boxing Day", taken);
+            return cachePut(holidayYearCache, cacheKey, finalizeHolidayList(list));
+        }
+
+        // "eu": widely observed European public holidays
+        list.push(
             fixedHoliday(year, 1, 1, "New Year's Day", true),
-            { ...nthWeekdayOfMonth(year, 1, 1, 3), name: "Martin Luther King Jr. Day", major: false },
-            { ...nthWeekdayOfMonth(year, 2, 1, 3), name: "Presidents' Day", major: false },
-            { ...nthWeekdayOfMonth(year, 5, 1, -1), name: "Memorial Day", major: true },
-            fixedHoliday(year, 6, 19, "Juneteenth", false),
-            fixedHoliday(year, 7, 4, "Independence Day", true),
-            { ...nthWeekdayOfMonth(year, 9, 1, 1), name: "Labor Day", major: true },
-            { ...nthWeekdayOfMonth(year, 10, 1, 2), name: "Columbus Day", major: false },
-            fixedHoliday(year, 11, 11, "Veterans Day", false),
-            { ...nthWeekdayOfMonth(year, 11, 4, 4), name: "Thanksgiving Day", major: true },
+            shiftHolidayDate(easter, -2, "Good Friday", true),
+            shiftHolidayDate(easter, 1, "Easter Monday", true),
+            fixedHoliday(year, 5, 1, "Labour Day", true),
+            shiftHolidayDate(easter, 39, "Ascension Day", true),
+            shiftHolidayDate(easter, 50, "Whit Monday", true),
             fixedHoliday(year, 12, 25, "Christmas Day", true),
-        ];
-        const res = mode === "major" ? all.filter((h) => h.major) : all;
-        return cachePut(holidayYearCache, cacheKey, res);
+            fixedHoliday(year, 12, 26, "St. Stephen's Day", true),
+        );
+        return cachePut(holidayYearCache, cacheKey, finalizeHolidayList(list));
     }
 
-    /** Upcoming US holidays between startDate (inclusive) and startDate + daysAhead. */
+    /** Backwards-compatible alias for US holidays (returns 6 major or 11 federal + observed weekend dates). */
+    function usHolidaysForYear(year, mode = "us") {
+        return holidaysForYear(year, mode);
+    }
+
+    /** Upcoming holidays between startDate (inclusive) and startDate + daysAhead. */
     function upcomingHolidays(startDate, daysAhead = 400, mode = "us") {
-        if (mode !== "major" && mode !== "us") return [];
+        if (!isHolidayMode(mode)) return [];
         const startMs = Date.UTC(startDate.y, startDate.m - 1, startDate.d);
         const endMs = startMs + daysAhead * 86400000;
         const years = [startDate.y, startDate.y + 1, startDate.y + 2];
         const out = [];
         for (const yr of years) {
-            for (const h of usHolidaysForYear(yr, mode)) {
+            for (const h of holidaysForYear(yr, mode)) {
                 const ms = Date.UTC(h.y, h.m - 1, h.d);
                 if (ms >= startMs && ms <= endMs) out.push(h);
             }
@@ -596,11 +743,11 @@
         return out;
     }
 
-    /** Look up a US holiday by "YYYY-MM-DD" date key. */
+    /** Look up a holiday by "YYYY-MM-DD" date key. */
     function holidayOnDateKey(key, mode = "us") {
         const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(key || ""));
-        if (!m || (mode !== "major" && mode !== "us")) return null;
-        return usHolidaysForYear(Number(m[1]), mode).find((h) => h.key === key) || null;
+        if (!m || !isHolidayMode(mode)) return null;
+        return holidaysForYear(Number(m[1]), mode).find((h) => h.key === key) || null;
     }
 
     function icsDate(date, offsetDays = 0) {
@@ -719,23 +866,29 @@
         const rawHolidayOpt = opts.holidays === undefined ? "" : String(opts.holidays);
         const holidayMode = rawHolidayOpt === "none"
             ? ""
-            : (rawHolidayOpt === "major" || rawHolidayOpt === "us"
+            : (isHolidayMode(rawHolidayOpt)
                 ? rawHolidayOpt
                 : (hasOsmPh ? "us" : ""));
-        const holidayRanges = hasOsmPh && rawHolidayOpt !== "major" && rawHolidayOpt !== "us"
+        const holidayRanges = hasOsmPh && !isHolidayMode(rawHolidayOpt)
             ? opts.publicHoliday
             : [];
         const holidaysList = holidayMode ? upcomingHolidays(today, 400, holidayMode) : [];
 
+        const holidayNotes = {
+            major: "Holidays: Marked closed on 6 major US holidays (plus observed weekend dates). Double-check holiday weekend hours before going.",
+            us: hasOsmPh && !rawHolidayOpt
+                ? "Holidays: Marked closed on US federal holidays (per OpenStreetMap, plus observed dates). Double-check holiday weekend hours before going."
+                : "Holidays: Marked closed on 11 US federal holidays (plus observed weekend dates). Double-check holiday weekend hours before going.",
+            ca: "Holidays: Marked closed on Canada statutory holidays. Double-check provincial and holiday weekend hours before going.",
+            uk: "Holidays: Marked closed on UK bank holidays (including substitute weekdays). Double-check holiday hours before going.",
+            eu: "Holidays: Marked closed on major EU public holidays. Double-check local holiday hours before going.",
+        };
+
         let holidayPolicyNote;
         if (holidayMode && holidayRanges.length > 0) {
-            holidayPolicyNote = `Holidays: Modified public holiday hours (${formatDay(holidayRanges)}) on US federal holidays. Double-check holiday weekend hours before going.`;
-        } else if (holidayMode === "major") {
-            holidayPolicyNote = "Holidays: Marked closed on 6 major US holidays (New Year's Day, Memorial Day, Independence Day, Labor Day, Thanksgiving, Christmas). Double-check long-weekend and observed-holiday hours before going.";
-        } else if (holidayMode === "us") {
-            holidayPolicyNote = hasOsmPh && !rawHolidayOpt
-                ? "Holidays: Marked closed on US federal holidays (per OpenStreetMap). Double-check long-weekend and observed-holiday hours before going."
-                : "Holidays: Marked closed on 11 US federal holidays. Double-check long-weekend and observed-holiday hours before going.";
+            holidayPolicyNote = `Holidays: Modified public holiday hours (${formatDay(holidayRanges)}) on public holidays. Double-check holiday weekend hours before going.`;
+        } else if (holidayNotes[holidayMode]) {
+            holidayPolicyNote = holidayNotes[holidayMode];
         } else {
             holidayPolicyNote = "Holidays: Regular weekly hours only — holiday and long-weekend hours may differ. Check before going.";
         }
@@ -891,6 +1044,92 @@
         return lines.map(foldLine).join("\r\n") + "\r\n";
     }
 
+    /**
+     * Build a single combined RFC 5545 .ics calendar for multiple places (up to 8).
+     * Deduplicates VTIMEZONE blocks across places and preserves each place's own hours, address, GEO, and holidays.
+     */
+    function buildBundleIcs(opts) {
+        const places = Array.isArray(opts.places) ? opts.places.slice(0, 8) : [];
+        if (places.length === 1) {
+            const p = places[0];
+            return buildIcs({
+                ...p,
+                timeZone: isValidTimeZone(p.timeZone) ? p.timeZone : opts.timeZone,
+                siteUrl: opts.siteUrl || p.siteUrl,
+                feedUrl: opts.feedUrl,
+                now: opts.now,
+                refresh: opts.refresh,
+                holidays: opts.holidays,
+            });
+        }
+        const now = opts.now || new Date();
+        const calLabel = clean(opts.name).slice(0, 120) || (places.length ? `9–5 — Saved Places (${places.length})` : "9–5 — Saved Places");
+        const primaryTz = places.map((p) => (isValidTimeZone(p.timeZone) ? p.timeZone : "")).find(Boolean)
+            || (isValidTimeZone(opts.timeZone) ? opts.timeZone : "UTC");
+        const safeFeedUrl = sanitizeHttpsUrl(opts.feedUrl);
+        const placeNames = places.map((p) => clean(p.name)).filter(Boolean);
+        const calDesc = `Opening hours for ${placeNames.join(", ") || "saved places"} (shown as Free).`;
+
+        const header = [
+            "BEGIN:VCALENDAR",
+            "VERSION:2.0",
+            "PRODID:-//9-5.app//9-5//EN",
+            "CALSCALE:GREGORIAN",
+            "METHOD:PUBLISH",
+            `NAME:${escapeText(calLabel)}`,
+            `X-WR-CALNAME:${escapeText(calLabel)}`,
+            `DESCRIPTION:${escapeText(calDesc)}`,
+            `X-WR-CALDESC:${escapeText(calDesc)}`,
+            `X-WR-TIMEZONE:${primaryTz}`,
+            "COLOR:#2d6a4f",
+            "X-APPLE-CALENDAR-COLOR:#2D6A4F",
+        ];
+        if (safeFeedUrl) header.push(`SOURCE;VALUE=URI:${safeFeedUrl}`);
+        if (opts.refresh && REFRESH_RE.test(opts.refresh)) {
+            header.push(`REFRESH-INTERVAL;VALUE=DURATION:${opts.refresh}`, `X-PUBLISHED-TTL:${opts.refresh}`);
+        }
+
+        const seenTz = new Set();
+        const vtzOut = [];
+        const eventsOut = [];
+
+        for (const p of places) {
+            const tz = isValidTimeZone(p.timeZone) ? p.timeZone : primaryTz;
+            const year = localToday(now, tz).y;
+            if (tz !== "UTC" && !seenTz.has(tz)) {
+                seenTz.add(tz);
+                vtzOut.push(...buildVtimezone(tz, year));
+            }
+            const single = buildIcs({
+                ...p,
+                timeZone: tz,
+                siteUrl: opts.siteUrl || p.siteUrl,
+                now,
+                holidays: opts.holidays,
+            }).replace(/\r\n /g, "");
+            // Extract VEVENT blocks from each place's canonical buildIcs output
+            const matches = single.match(/BEGIN:VEVENT[\s\S]*?END:VEVENT/g) || [];
+            for (const block of matches) {
+                eventsOut.push(...block.split("\r\n"));
+            }
+        }
+
+        if (eventsOut.length === 0) {
+            return buildIcs({
+                name: calLabel,
+                days: new Array(7).fill(undefined),
+                timeZone: primaryTz,
+                siteUrl: opts.siteUrl,
+                feedUrl: opts.feedUrl,
+                now,
+                refresh: opts.refresh,
+            });
+        }
+
+        const allLines = [...header, ...vtzOut, ...eventsOut, "END:VCALENDAR"];
+        return allLines.map(foldLine).join("\r\n") + "\r\n";
+    }
+
     return {
         DAY_NAMES,
         clean,
@@ -910,10 +1149,13 @@
         isValidTimeZone,
         sanitizeHttpsUrl,
         offsetToTimeZone,
+        isHolidayMode,
+        holidaysForYear,
         usHolidaysForYear,
         upcomingHolidays,
         holidayOnDateKey,
         buildIcs,
+        buildBundleIcs,
         slugify,
         hash,
     };
