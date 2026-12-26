@@ -374,9 +374,14 @@ async function lookupHerePlace({ name, address, lat, lng, nearLat = NaN, nearLng
 function getHereDetailsById(hereId) {
     return getOrFetch(detailsCache, inFlightDetails, hereId, DETAILS_TTL_MS, async () => {
         const apiKey = HERE_API_KEY.value() || process.env.HERE_API_KEY;
-        if (!apiKey || !hereDailyBudget.consume()) {
+        if (!apiKey) {
             const err = new Error("HERE unavailable");
             err.status = 404;
+            throw err;
+        }
+        if (!hereDailyBudget.consume()) {
+            const err = new Error("HERE daily lookup cap reached");
+            err.status = 503;
             throw err;
         }
         const params = new URLSearchParams({ id: hereId, show: "tz", apiKey });
@@ -499,7 +504,8 @@ async function resolvePlaceWaterfall({ name, address, lat, lng, nearLat = NaN, n
         ? `pid:${placeId}`
         : `wf:${name.toLowerCase()}|${address.toLowerCase()}|${Number.isFinite(lat) ? lat.toFixed(4) : ""}|${Number.isFinite(lng) ? lng.toFixed(4) : ""}|${Number.isFinite(nearLat) ? nearLat.toFixed(2) : ""}|${Number.isFinite(nearLng) ? nearLng.toFixed(2) : ""}`;
 
-    return getOrFetch(placeWaterfallCache, inFlightPlace, cacheKey, PLACE_TTL_MS, async () => {
+    const ttlForModel = (val) => (sourceForPlaceId(val?.placeId) === "google" ? GOOGLE_DETAILS_TTL_MS : PLACE_TTL_MS);
+    return getOrFetch(placeWaterfallCache, inFlightPlace, cacheKey, ttlForModel, async () => {
         // Saved IDs can come from any provider. Check OSM first: "osm-node-1" also matches the Google pattern.
         if (placeId && OSM_ID_RE.test(placeId)) {
             const m = await getOsmDetailsById(placeId);
@@ -865,9 +871,11 @@ exports.hours = onRequest(
             send(res, 404, "text/plain; charset=utf-8", "Not Found");
         } catch (err) {
             console.error("hours error:", err.message);
-            if (err.status === 429) {
-                res.setHeader("Retry-After", "3600");
-                send(res, 429, "text/plain; charset=utf-8", "Daily lookup limit reached; try again tomorrow");
+            if (err.status === 429 || err.status === 503) {
+                res.setHeader("Retry-After", err.status === 429 ? "3600" : "300");
+                send(res, err.status, "text/plain; charset=utf-8", err.status === 429
+                    ? "Daily lookup limit reached; try again tomorrow"
+                    : "Lookup service temporarily busy; try again shortly");
                 return;
             }
             const status = err.status === 400 || err.status === 404 ? 404 : 502;

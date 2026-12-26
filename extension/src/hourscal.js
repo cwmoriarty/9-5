@@ -432,16 +432,19 @@
         };
     }
 
-    /** Synthesize a compact RFC 5545 VTIMEZONE block for any IANA zone using Intl (cached per zone+year). */
+    /** Synthesize a compact RFC 5545 VTIMEZONE block for any IANA zone using Intl (cached per zone+anchorYear). */
     function buildVtimezone(timeZone, year) {
         if (!timeZone || timeZone === "UTC" || !isValidTimeZone(timeZone)) return [];
-        const cacheKey = `${timeZone}|${year}`;
+        // Anchor DST transitions to year - 1 so every VEVENT DTSTART from Jan 1 of `year` onward
+        // is strictly preceded by an active STANDARD/DAYLIGHT observance (RFC 5545 §3.6.5).
+        const anchorYear = Math.max(1970, Number(year) - 1);
+        const cacheKey = `${timeZone}|${anchorYear}`;
         const hit = vtimezoneCache.get(cacheKey);
         if (hit) return hit;
 
         const samples = [];
         for (let mo = 0; mo <= 12; mo++) {
-            const ms = Date.UTC(year, mo, 1, 12, 0, 0);
+            const ms = Date.UTC(anchorYear, mo, 1, 12, 0, 0);
             samples.push({ ms, off: zoneOffsetAt(timeZone, ms) });
         }
 

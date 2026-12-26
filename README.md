@@ -1,17 +1,19 @@
 # 9–5 (`9-5.app`)
 
-Live: **https://9-5.app** · Dev preview: **https://cwmoriarty.com/9-5/** · Privacy: **https://cwmoriarty.com/privacy/**
+Live: **https://9-5.app** · Dev preview: **https://cwmoriarty.com/9-5/** · Firefox Add-on: **https://addons.mozilla.org/en-US/firefox/addon/9-5/** · Privacy: **https://cwmoriarty.com/privacy/**
 
 A web app and Chrome/Firefox extension that adds opening hours for any place to **Apple Calendar** (`webcal://`) or **Google Calendar** as weekly recurring events marked **Free** (`TRANSP:TRANSPARENT`).
 
 ## Features
 
-- **Interactive map & search**: Apple MapKit JS on the right (top on mobile) with automatic Leaflet + OpenStreetMap fallback (`?map=osm`) and optional Google Maps (`?map=google`). Click any business icon, tap a map label, or search.
+- **Interactive map & search**: Apple MapKit JS on the right (top on mobile) with automatic Leaflet + OpenStreetMap fallback (`?map=osm`). Click any business icon, tap a map label, or search.
 - **Shrinkable map**: Collapse the desktop map to a bottom-right corner pane, or collapse the mobile map into a compact search bar.
 - **Live 7-day calendar preview**: Shows open hours in the place's local time zone, optional sample user events, and an event inspector.
-- **Holiday handling**: Supports OpenStreetMap `PH` holiday rules plus an optional US holiday selector (`Skip 6 major US holidays` or `Skip 11 US federal holidays`) using RFC 5545 `EXDATE` exclusions and Free holiday banners.
-- **Shareable URLs**: Selecting a place updates the URL with `?name=<place>&place=<id>`.
-- **Browser extension**: Replaces the "Nearby" button on Google Maps place pages with **"Add hours to calendar"**.
+- **Holiday handling**: Supports OpenStreetMap `PH` holiday rules plus US major (6), US federal (11) with observed weekend dates, Canada statutory holidays, UK bank holidays (with substitute days), and EU public holidays using RFC 5545 `EXDATE` exclusions and Free holiday notices.
+- **Multi-place bundles**: Bundle up to 8 places into one combined `webcal://` or Google Calendar feed (`/hours/bundle.ics?ids=...`) with shareable `?bundle=...` links.
+- **Offline PWA**: Service worker caches the app shell and non-Google place lookups for instant repeat loads.
+- **Shareable URLs**: Selecting a place updates the URL with `?name=<place>&place=<id>` (plus `?holidays=<mode>` when selected) with dynamic Open Graph cards.
+- **Browser extension**: Replaces the "Nearby" button on Google Maps place pages with **"Add hours to calendar"** (plus local `.ics` download fallback).
 
 ## Architecture
 
@@ -44,10 +46,10 @@ scripts/
 
 ### Hours Lookup Waterfall & Caching
 
-1. **Cloudflare Edge + Workers KV (`HOURS_KV`)**: Canonicalizes and SHA-256 hashes cache keys. Caches `/hours/place` and `/hours/resolve` for 30 days (1 day when no hours are listed), `/hours/<id>.ics` for 7 days, and `/hours/mapkit-token` at the edge for 25 minutes.
-2. **Tier 1 — OpenStreetMap (Overpass)**: Free. Races two public mirrors with a 2.2s timeout.
+1. **Cloudflare Edge + Workers KV (`HOURS_KV`)**: Canonicalizes and SHA-256 hashes cache keys (`v9:`). Caches OSM/HERE `/hours/place` and `/hours/resolve` for 30 days (1 day when no hours are listed), synthesizes `/hours/<id>.ics` and `/hours/bundle.ics` directly at the edge (`EDGE-GEN`), and caches `/hours/mapkit-token` at the edge for 25 minutes. Google Places hours bypass persistent KV (`X-Hours-Cache: BYPASS`, `max-age=300`) to comply with Google Maps Platform ToS §3.2.3(b).
+2. **Tier 1 — OpenStreetMap (Overpass)**: Free. Races two public mirrors with a 1.2s lookup timeout.
 3. **Tier 2 — HERE Places API**: 30k free requests/month, \$0.88/1k after, capped by per-instance `DailyBudget`.
-4. **Tier 3 — Google Places API (New)**: Capped at 30 lookups/day to stay within the free tier.
+4. **Tier 3 — Google Places API (New)**: Capped at 30 lookups/day to stay within the free tier, never persistently cached.
 
 ## Develop
 
@@ -77,5 +79,5 @@ Pushes to `main` also deploy the dev preview to GitHub Pages via [.github/workfl
 ## Limitations
 
 - The Google Maps extension expects English day names and the English "Nearby" button label.
-- Holiday presets cover US federal holidays (plus OpenStreetMap `PH` rules when present).
-- Generated `.ics` feeds include synthesized RFC 5545 `VTIMEZONE` definitions (with DST transitions), RFC 7986 `COLOR`/`NAME`/`SOURCE`, and Apple Maps `GEO`/`X-APPLE-STRUCTURED-LOCATION` cards when coordinates are available.
+- Holiday presets cover US (major/federal + observed), Canada, UK (with substitute weekdays), and EU public holidays (plus OpenStreetMap `PH` rules when present).
+- Generated `.ics` feeds include synthesized RFC 5545 `VTIMEZONE` definitions anchored to `year - 1` (covering Jan 1 onward cleanly), RFC 7986 `COLOR`/`NAME`/`SOURCE`, and Apple Maps `GEO`/`X-APPLE-STRUCTURED-LOCATION` cards when coordinates are available.

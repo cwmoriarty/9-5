@@ -68,8 +68,8 @@ test("builds an .ics with weekly RRULEs, VTIMEZONE, GEO/Apple Maps card, color, 
     assert.match(unfolded, /X-APPLE-CALENDAR-COLOR:#2D6A4F\r\n/);
     assert.match(unfolded, /SOURCE;VALUE=URI:https:\/\/9-5\.app\/hours\/ChIJ123\.ics\r\n/);
     assert.match(unfolded, /BEGIN:VTIMEZONE\r\nTZID:America\/New_York\r\n/);
-    assert.match(unfolded, /BEGIN:DAYLIGHT\r\nDTSTART:20260308T020000\r\nTZOFFSETFROM:-0500\r\nTZOFFSETTO:-0400\r\n/);
-    assert.match(unfolded, /BEGIN:STANDARD\r\nDTSTART:20261101T020000\r\nTZOFFSETFROM:-0400\r\nTZOFFSETTO:-0500\r\n/);
+    assert.match(unfolded, /BEGIN:DAYLIGHT\r\nDTSTART:20250309T020000\r\nTZOFFSETFROM:-0500\r\nTZOFFSETTO:-0400\r\n/);
+    assert.match(unfolded, /BEGIN:STANDARD\r\nDTSTART:20251102T020000\r\nTZOFFSETFROM:-0400\r\nTZOFFSETTO:-0500\r\n/);
     assert.match(unfolded, /SUMMARY:Beverly Bootstraps Thrift Shop \(Open\)\r\n/);
     assert.match(unfolded, /GEO:42\.551700;-70\.883200\r\n/);
     assert.match(unfolded, /X-APPLE-STRUCTURED-LOCATION;VALUE=URI;X-ADDRESS="198 Rantoul St, Beverly, MA 01915";X-APPLE-RADIUS=72;X-TITLE="Beverly Bootstraps Thrift Shop":geo:42\.551700,-70\.883200\r\n/);
@@ -96,6 +96,13 @@ test("buildVtimezone handles DST, non-DST, half-hour, and UTC zones and formatCo
     const london = HC.buildVtimezone("Europe/London", 2026).join("\n");
     assert.match(london, /BYMONTH=3;BYDAY=-1SU/);
     assert.match(london, /BYMONTH=10;BYDAY=-1SU/);
+    // Jan 1, 2027 check (Northern & Southern Hemisphere): VTIMEZONE DTSTARTs must strictly precede Jan 1, 2027.
+    const ny2027 = HC.buildVtimezone("America/New_York", 2027).join("\n");
+    assert.match(ny2027, /DTSTART:20260308T020000/);
+    assert.match(ny2027, /DTSTART:20261101T020000/);
+    const syd2027 = HC.buildVtimezone("Australia/Sydney", 2027).join("\n");
+    assert.match(syd2027, /BEGIN:STANDARD\nDTSTART:20260405T030000/);
+    assert.match(syd2027, /BEGIN:DAYLIGHT\nDTSTART:20261004T020000/);
     assert.equal(HC.formatCompactWeek(HC.parseWeek(BEVERLY).days), "Mon–Fri 9:30 AM–6 PM · Sat 10 AM–5 PM · Sun Closed");
 });
 

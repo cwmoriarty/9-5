@@ -2,8 +2,8 @@ import {
     WEEKDAY_SHORT, WEEKDAY_LONG, SAMPLE_TEMPLATES,
     allDayLabel, blocksForWeekday, timeWindow, gutterLabels, layoutDay,
     placeNow, addDays, openStatus, rangeLabel, longTime, shortTime, guessTimeZone,
-} from "./preview.mjs?v=6";
-import { parseOsmHours, formatOsmAddress } from "./osm-hours.mjs?v=6";
+} from "./preview.mjs?v=7";
+import { parseOsmHours, formatOsmAddress } from "./osm-hours.mjs?v=7";
 
 const HC = globalThis.HoursCal;
 const CONFIG = {
@@ -32,20 +32,22 @@ function googleSearchUrl(name, address) {
     return `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(q || "place")}`;
 }
 
+const ALLOW_CLIENT_GOOGLE = Boolean(CONFIG.mapsApiKey && !CONFIG.backendUrl);
+
 const SAMPLE_PLACE = {
-    placeId: "ChIJpYzGhB8U44kRyEwhZcWP73M",
-    name: "Beverly Bootstraps Thrift Shop",
-    address: "198 Rantoul St, Beverly, MA 01915",
-    url: googleSearchUrl("Beverly Bootstraps Thrift Shop", "198 Rantoul St, Beverly, MA 01915"),
-    lat: 42.5517,
-    lng: -70.8832,
+    placeId: "here:pds:place:840drtd5-ba5b17f56d874dcaa5df9bbce1cbe990",
+    name: "Atomic Cafe",
+    address: "265 Cabot St, Beverly, MA 01915",
+    url: googleSearchUrl("Atomic Cafe", "265 Cabot St, Beverly, MA 01915"),
+    lat: 42.55035,
+    lng: -70.87764,
     timeZone: "America/New_York",
-    utcOffsetMinutes: null,
-    days: HC.parseWeek("Sunday, Closed; Monday, 9:30 AM to 6 PM; Tuesday, 9:30 AM to 6 PM; " +
-        "Wednesday, 9:30 AM to 6 PM; Thursday, 9:30 AM to 6 PM; Friday, 9:30 AM to 6 PM; Saturday, 10 AM to 5 PM").days,
+    utcOffsetMinutes: -300,
+    days: HC.parseWeek("Sunday, 8 AM to 5 PM; Monday, 7 AM to 6 PM; Tuesday, 7 AM to 6 PM; " +
+        "Wednesday, 7 AM to 6 PM; Thursday, 7 AM to 6 PM; Friday, 7 AM to 6 PM; Saturday, 8 AM to 6 PM").days,
 };
 
-const state = { place: SAMPLE_PLACE, dayOffset: 0, showSample: false, holidays: "", bundle: [] };
+const state = { place: SAMPLE_PLACE, dayOffset: 0, showSample: false, holidays: "", bundle: [], preserveBundleUrl: false };
 const MAX_BUNDLE = 8;
 const $ = (id) => document.getElementById(id);
 
@@ -108,13 +110,14 @@ function getCachedPlace(key) {
     }
 }
 
-function putCachedPlace(keys, model) {
+function putCachedPlace(keys, model, persistSession = true) {
     if (!model) return;
     const validKeys = keys.filter(Boolean);
     for (const k of validKeys) {
         if (placeMemCache.size >= 120) placeMemCache.delete(placeMemCache.keys().next().value);
         placeMemCache.set(k, model);
     }
+    if (!persistSession) return;
     try {
         const store = JSON.parse(sessionStorage.getItem(PLACE_CACHE_KEY) || "{}");
         for (const k of validKeys) store[k] = model;
@@ -747,7 +750,9 @@ $("bundleAddBtn").addEventListener("click", () => {
 $("bundleShareBtn").addEventListener("click", async () => {
     const ids = state.bundle.map((b) => b.placeId).filter(Boolean);
     if (!ids.length) return;
-    const url = `${location.origin}${location.pathname}?bundle=${encodeURIComponent(ids.join(","))}`;
+    const qs = new URLSearchParams({ bundle: ids.join(",") });
+    if (HC.isHolidayMode(state.holidays)) qs.set("holidays", state.holidays);
+    const url = `${location.origin}${location.pathname}?${qs.toString()}`;
     try {
         await navigator.clipboard.writeText(url);
         $("actionNote").textContent = "Bundle share link copied.";
@@ -758,7 +763,9 @@ $("bundleShareBtn").addEventListener("click", async () => {
 
 $("bundleClearBtn").addEventListener("click", () => {
     state.bundle = [];
+    state.preserveBundleUrl = false;
     saveBundle();
+    syncUrl(state.place);
     syncLinks();
     $("actionNote").textContent = "Bundle cleared.";
 });
@@ -801,8 +808,17 @@ function toggleUrlBox(force) {
 }
 $("clockToggle").addEventListener("click", () => toggleUrlBox());
 $("showUrlAction").addEventListener("click", () => toggleUrlBox(true));
+function currentShareUrl() {
+    const { place } = state;
+    const qs = new URLSearchParams();
+    if (place?.name) qs.set("name", place.name);
+    if (place?.placeId && PLACE_ID_RE.test(place.placeId)) qs.set("place", place.placeId);
+    if (HC.isHolidayMode(state.holidays)) qs.set("holidays", state.holidays);
+    const q = qs.toString();
+    return `${location.origin}${location.pathname}${q ? `?${q}` : ""}`;
+}
 $("shareLinkBtn").addEventListener("click", async () => {
-    const shareUrl = location.href;
+    const shareUrl = currentShareUrl();
     const title = `${state.place.name} — Opening Hours (9–5)`;
     try {
         if (navigator.share && matchMedia("(pointer: coarse)").matches) {
@@ -849,6 +865,7 @@ $("optHolidays").addEventListener("change", (e) => {
     const v = e.target.value;
     state.holidays = HC.isHolidayMode(v) ? v : "";
     savePrefs({ holidays: state.holidays });
+    syncUrl(state.place);
     syncLinks();
     renderCalendar();
 });
@@ -862,14 +879,27 @@ document.addEventListener("keydown", (e) => {
 });
 
 function syncUrl(place) {
-    if (!place || place === SAMPLE_PLACE || !place.name) return;
+    if (!place || !place.name) return;
     try {
         const url = new URL(location.href);
         const next = new URLSearchParams();
-        next.set("name", place.name);
-        if (place.placeId && PLACE_ID_RE.test(place.placeId)) {
-            next.set("place", place.placeId);
+        if (state.preserveBundleUrl && state.bundle.length && state.bundle.some((b) => b.placeId === place.placeId)) {
+            next.set("bundle", state.bundle.map((b) => b.placeId).join(","));
+        } else {
+            state.preserveBundleUrl = false;
+            if (place === SAMPLE_PLACE && !HC.isHolidayMode(state.holidays)) {
+                const mapParam = url.searchParams.get("map");
+                if (mapParam) next.set("map", mapParam);
+                url.search = next.toString();
+                history.replaceState(null, "", url.pathname + url.search + url.hash);
+                return;
+            }
+            next.set("name", place.name);
+            if (place.placeId && PLACE_ID_RE.test(place.placeId)) {
+                next.set("place", place.placeId);
+            }
         }
+        if (HC.isHolidayMode(state.holidays)) next.set("holidays", state.holidays);
         // Preserve any explicit map override (?map=osm / ?map=google).
         const mapParam = url.searchParams.get("map");
         if (mapParam) next.set("map", mapParam);
@@ -963,7 +993,7 @@ async function fetchGooglePlaceById(placeId) {
 }
 
 async function fetchGoogleFallback(query, lat, lng) {
-    if (!CONFIG.mapsApiKey) return null;
+    if (!ALLOW_CLIENT_GOOGLE) return null;
     const cacheKey = `q:${query.toLowerCase()}|${lat?.toFixed?.(3) || ""}|${lng?.toFixed?.(3) || ""}`;
     const cache = loadGoogleCache();
     if (cache[cacheKey]) return cache[cacheKey];
@@ -988,7 +1018,7 @@ async function fetchGoogleFallback(query, lat, lng) {
 const EXCLUDED_NEARBY_TYPES = ["bus_stop", "transit_station", "transit_stop", "parking", "atm"];
 
 async function fetchGoogleNearbyCandidates(lat, lng, radiusMeters) {
-    if (!CONFIG.mapsApiKey) return [];
+    if (!ALLOW_CLIENT_GOOGLE) return [];
     const search = await googlePlacesFetch("https://places.googleapis.com/v1/places:searchNearby", {
         method: "POST",
         body: {
@@ -1014,7 +1044,7 @@ async function fetchGoogleNearbyCandidates(lat, lng, radiusMeters) {
 }
 
 async function searchGoogleCandidates(query, lat, lng) {
-    if (!CONFIG.mapsApiKey) return [];
+    if (!ALLOW_CLIENT_GOOGLE) return [];
     const body = { textQuery: query, pageSize: 5 };
     if (Number.isFinite(lat) && Number.isFinite(lng)) {
         body.locationBias = { circle: { center: { latitude: lat, longitude: lng }, radius: 15000 } };
@@ -1188,48 +1218,59 @@ function placeQueryCacheKey({ name = "", address = "", lat, lng, nearLat, nearLn
     return n ? `q:${n}|${a}` : "";
 }
 
+const inFlightPlaceFetch = new Map();
+
 async function fetchBackendPlace({ name = "", address = "", lat, lng, nearLat, nearLng, placeId = "" }) {
     const base = HC.sanitizeHttpsUrl(CONFIG.backendUrl).replace(/\/+$/, "");
     if (!base) return null;
     const qKey = placeQueryCacheKey({ name, address, lat, lng, nearLat, nearLng, placeId });
     const cached = getCachedPlace(qKey);
     if (cached) return cached;
+    if (qKey && inFlightPlaceFetch.has(qKey)) return inFlightPlaceFetch.get(qKey);
 
-    const qs = new URLSearchParams();
-    if (placeId) qs.set("placeId", placeId);
-    if (name) qs.set("name", name.slice(0, 140));
-    if (address) qs.set("address", address.slice(0, 200));
-    if (Number.isFinite(lat) && Number.isFinite(lng)) {
-        qs.set("lat", lat.toFixed(6));
-        qs.set("lng", lng.toFixed(6));
-    } else if (Number.isFinite(nearLat) && Number.isFinite(nearLng)) {
-        qs.set("near", `${nearLat.toFixed(2)},${nearLng.toFixed(2)}`);
+    const reqPromise = (async () => {
+        const qs = new URLSearchParams();
+        if (placeId) qs.set("placeId", placeId);
+        if (name) qs.set("name", name.slice(0, 140));
+        if (address) qs.set("address", address.slice(0, 200));
+        if (Number.isFinite(lat) && Number.isFinite(lng)) {
+            qs.set("lat", lat.toFixed(6));
+            qs.set("lng", lng.toFixed(6));
+        } else if (Number.isFinite(nearLat) && Number.isFinite(nearLng)) {
+            qs.set("near", `${nearLat.toFixed(2)},${nearLng.toFixed(2)}`);
+        }
+        const res = await fetch(`${base}/hours/place?${qs}`);
+        if (!res.ok) return null;
+        const bypassed = res.headers.get("X-Hours-Cache") === "BYPASS";
+        const d = await res.json();
+        if (!d || !Array.isArray(d.days)) return null;
+        const model = {
+            placeId: d.placeId || "",
+            name: d.name || name || "Place",
+            address: d.address || address || "",
+            businessStatus: d.businessStatus || "",
+            url: d.url || googleSearchUrl(d.name || name, d.address || address),
+            lat: Number.isFinite(d.lat) ? d.lat : lat,
+            lng: Number.isFinite(d.lng) ? d.lng : lng,
+            timeZone: HC.isValidTimeZone(d.timeZone) ? d.timeZone : "",
+            utcOffsetMinutes: Number.isFinite(d.utcOffsetMinutes) ? d.utcOffsetMinutes : null,
+            days: d.days.map((r) => (r == null ? undefined : r)),
+            ...(Array.isArray(d.publicHoliday) ? { publicHoliday: d.publicHoliday } : {}),
+        };
+        putCachedPlace([
+            qKey,
+            model.placeId ? `pid:${model.placeId}` : "",
+            Number.isFinite(model.lat) && Number.isFinite(model.lng)
+                ? placeQueryCacheKey({ name: model.name, lat: model.lat, lng: model.lng })
+                : "",
+        ], model, !bypassed);
+        return model;
+    })();
+    if (qKey) {
+        inFlightPlaceFetch.set(qKey, reqPromise);
+        reqPromise.finally(() => inFlightPlaceFetch.delete(qKey));
     }
-    const res = await fetch(`${base}/hours/place?${qs}`);
-    if (!res.ok) return null;
-    const d = await res.json();
-    if (!d || !Array.isArray(d.days)) return null;
-    const model = {
-        placeId: d.placeId || "",
-        name: d.name || name || "Place",
-        address: d.address || address || "",
-        businessStatus: d.businessStatus || "",
-        url: d.url || googleSearchUrl(d.name || name, d.address || address),
-        lat: Number.isFinite(d.lat) ? d.lat : lat,
-        lng: Number.isFinite(d.lng) ? d.lng : lng,
-        timeZone: HC.isValidTimeZone(d.timeZone) ? d.timeZone : "",
-        utcOffsetMinutes: Number.isFinite(d.utcOffsetMinutes) ? d.utcOffsetMinutes : null,
-        days: d.days.map((r) => (r == null ? undefined : r)),
-        ...(Array.isArray(d.publicHoliday) ? { publicHoliday: d.publicHoliday } : {}),
-    };
-    putCachedPlace([
-        qKey,
-        model.placeId ? `pid:${model.placeId}` : "",
-        Number.isFinite(model.lat) && Number.isFinite(model.lng)
-            ? placeQueryCacheKey({ name: model.name, lat: model.lat, lng: model.lng })
-            : "",
-    ], model);
-    return model;
+    return reqPromise;
 }
 
 function showNearbyChooser(choices) {
@@ -1510,7 +1551,7 @@ async function selectAtMapPoint(lat, lng) {
     }
 
     // 3. Also pull active nearby Places when OSM has nothing at that spot or multiple tenants share a building
-    if (CONFIG.mapsApiKey && candidates.length === 0) {
+    if (ALLOW_CLIENT_GOOGLE && candidates.length === 0) {
         setMapStatus("Finding place…");
         try {
             const gNear = await fetchGoogleNearbyCandidates(lat, lng, Math.min(radius, 50));
@@ -1536,7 +1577,7 @@ async function selectAtMapPoint(lat, lng) {
     // If the top match was permanently closed (stale tile label like "Back East") or several places
     // share the same building within 25m, offer a quick chooser popup right on the pin.
     let choices = unique.filter((c) => c.dist <= 28);
-    if (state.place.businessStatus === "CLOSED_PERMANENTLY" && CONFIG.mapsApiKey) {
+    if (state.place.businessStatus === "CLOSED_PERMANENTLY" && ALLOW_CLIENT_GOOGLE) {
         try {
             const fresh = await fetchGoogleNearbyCandidates(lat, lng, 40);
             if (reqId !== clickLookupId) return;
@@ -1795,7 +1836,7 @@ async function runSearch(query) {
         }
     }
 
-    if (mapMode === "google" && CONFIG.mapsApiKey) {
+    if (mapMode === "google" && ALLOW_CLIENT_GOOGLE) {
         try {
             const gItems = await searchGoogleCandidates(query, center?.lat, center?.lng);
             if (!signal.aborted) renderSearchOptions(gItems);
@@ -1852,7 +1893,7 @@ async function runSearch(query) {
         ? items.filter((it) => distanceMeters(center.lat, center.lng, it.lat, it.lng) < 25000).length
         : items.length;
 
-    if (nearbyCount === 0 && CONFIG.mapsApiKey) {
+    if (nearbyCount === 0 && ALLOW_CLIENT_GOOGLE) {
         try {
             const gItems = await searchGoogleCandidates(query, center?.lat, center?.lng);
             if (signal.aborted) return;
@@ -2172,7 +2213,7 @@ async function initMap() {
     }
 
     if (!amap) {
-        if (!CONFIG.mapsApiKey || modeParam === "osm") {
+        if (!ALLOW_CLIENT_GOOGLE || modeParam === "osm") {
             await initOsmMap();
         } else {
             await initGoogleMap();
@@ -2251,10 +2292,13 @@ if (CONFIG.env) {
 }
 state.showSample = loadPrefs().showSampleUserCal ?? false;
 $("optSample").checked = state.showSample;
-const savedHolidays = loadPrefs().holidays;
-state.holidays = HC.isHolidayMode(savedHolidays) ? savedHolidays : "";
-$("optHolidays").value = state.holidays;
 const bootParams = new URLSearchParams(location.search);
+const urlHoliday = (bootParams.get("holidays") || "").trim().toLowerCase();
+const savedHolidays = loadPrefs().holidays;
+state.holidays = HC.isHolidayMode(urlHoliday)
+    ? urlHoliday
+    : (HC.isHolidayMode(savedHolidays) ? savedHolidays : "");
+$("optHolidays").value = state.holidays;
 const urlBundleIds = (bootParams.get("bundle") || "")
     .split(",")
     .map((s) => s.trim())
@@ -2263,6 +2307,7 @@ const urlBundleIds = (bootParams.get("bundle") || "")
 const savedBundle = Array.isArray(loadPrefs().bundle)
     ? loadPrefs().bundle.filter((b) => b && PLACE_ID_RE.test(b.placeId || "")).slice(0, MAX_BUNDLE)
     : [];
+state.preserveBundleUrl = urlBundleIds.length > 0;
 state.bundle = urlBundleIds.length
     ? urlBundleIds.map((placeId) => ({
         placeId,

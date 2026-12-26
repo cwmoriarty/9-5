@@ -38,7 +38,8 @@ async function getOrFetch(cache, inFlight, key, ttlMs, fetcher) {
     const promise = (async () => {
         try {
             const value = await fetcher();
-            if (value != null) cache.set(key, value, ttlMs);
+            const resolvedTtl = typeof ttlMs === "function" ? ttlMs(value) : ttlMs;
+            if (value != null && resolvedTtl > 0) cache.set(key, value, resolvedTtl);
             return value;
         } finally {
             inFlight.delete(key);

@@ -10,8 +10,8 @@
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-eval' 'wasm-unsafe-eval' blob: https://cdn.apple-mapkit.com https://*.apple-mapkit.com https://maps.googleapis.com https://unpkg.com/leaflet@1.9.4/ https://static.cloudflareinsights.com; style-src 'self' 'unsafe-inline' https://cdn.apple-mapkit.com https://*.apple-mapkit.com https://fonts.googleapis.com https://unpkg.com/leaflet@1.9.4/; img-src 'self' data: blob: https://*.apple-mapkit.com https://*.ls.apple.com https://*.googleapis.com https://*.gstatic.com https://*.google.com https://*.googleusercontent.com https://tile.openstreetmap.org https://unpkg.com/leaflet@1.9.4/; font-src 'self' https://fonts.gstatic.com https://*.apple-mapkit.com; connect-src 'self' blob: https://*.apple-mapkit.com https://*.ls.apple.com https://*.googleapis.com https://*.gstatic.com https://*.google.com https://nominatim.openstreetmap.org https://overpass-api.de https://overpass.kumi.systems https://9-5.app https://hours-calendar-516220.web.app https://cloudflareinsights.com; worker-src 'self' blob: https://*.apple-mapkit.com; frame-src https://*.apple-mapkit.com; object-src 'none'; base-uri 'self'; form-action 'none'">
   <link rel="preconnect" href="https://cdn.apple-mapkit.com" crossorigin>
   <link rel="preload" href="https://cdn.apple-mapkit.com/mk/5.x.x/mapkit.core.js" as="script" crossorigin>
-  <link rel="modulepreload" href="./preview.mjs?v=6">
-  <link rel="modulepreload" href="./osm-hours.mjs?v=6">
+  <link rel="modulepreload" href="./preview.mjs?v=7">
+  <link rel="modulepreload" href="./osm-hours.mjs?v=7">
   <link rel="manifest" href="./manifest.webmanifest">
   <link rel="icon" href="./favicon.svg" type="image/svg+xml">
   <link rel="icon" href="./favicon.ico" sizes="32x32">
@@ -29,10 +29,10 @@
   <meta name="twitter:title" content="9–5 — Opening Hours Calendar">
   <meta name="twitter:description" content="Add opening hours for any place to Apple Calendar or Google Calendar as Free weekly events.">
   <meta name="twitter:image" content="https://9-5.app/og-card.png">
-  <link rel="stylesheet" href="./app.css?v=6">
+  <link rel="stylesheet" href="./app.css?v=7">
   <!-- config.js is generated at deploy time (scripts/write-config.mjs) and is not in git. -->
   <script defer src="./config.js"></script>
-  <script defer src="./hourscal.js?v=6"></script>
+  <script defer src="./hourscal.js?v=7"></script>
 </head>
 
 <body>
@@ -184,7 +184,7 @@
       <p id="actionNote" class="place-subline action-note" role="status"></p>
 
       <footer class="libleft">
-        <div>👨‍💻 <a href="https://cwmoriarty.com">cwmoriarty.com</a> <span aria-hidden="true">·</span> <a href="https://cwmoriarty.com/privacy/" target="_blank" rel="noopener">Privacy</a></div>
+        <div>👨‍💻 <a href="https://cwmoriarty.com">cwmoriarty.com</a> <span aria-hidden="true">·</span> <a href="https://cwmoriarty.com/privacy/" target="_blank" rel="noopener">Privacy</a> <span aria-hidden="true">·</span> Hours: <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OSM</a> &amp; <a href="https://legal.here.com/terms" target="_blank" rel="noopener">HERE</a></div>
       </footer>
     </main>
 
@@ -243,7 +243,7 @@
     </div>
   </div>
 
-  <script type="module" src="./app.mjs?v=6"></script>
+  <script type="module" src="./app.mjs?v=7"></script>
 </body>
 
 </html>

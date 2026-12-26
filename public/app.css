@@ -1610,7 +1610,7 @@ a {
   }
 
   .week-hours {
-    gap: 0.125rem 1rem;
+    gap: 0.125rem 0;
   }
 
   .cal-gutter-col,

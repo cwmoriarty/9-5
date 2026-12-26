@@ -22,8 +22,10 @@ const GOOGLE_ID_RE = /^[A-Za-z0-9_-]{10,300}$/;
 const HERE_ID_RE = /^here:[A-Za-z0-9:_-]{8,240}$/;
 const OSM_ID_RE = /^osm-(?:node|way|relation)-\d{1,18}$/;
 const SAFE_TZ_RE = /^[A-Za-z0-9_+-]+(?:\/[A-Za-z0-9_+-]+)*$/;
-const STATIC_ASSET_RE = /^\/(?:(?:app|sunblock)\.css|(?:app|preview|osm-hours)\.mjs|hourscal\.js|manifest\.webmanifest|favicon\.(?:svg|ico)|apple-touch-icon\.png|icon-(?:192|512)\.png|og-card\.png)$/;
-const STATIC_CACHE_VER = "s6";
+const STATIC_ASSET_RE = /^\/(?:app\.css|(?:app|preview|osm-hours)\.mjs|hourscal\.js|manifest\.webmanifest|robots\.txt|favicon\.(?:svg|ico)|apple-touch-icon\.png|icon-(?:192|512)\.png|og-card\.png)$/;
+const STATIC_CACHE_VER = "s7";
+const KV_PREFIX = "v9:";
+const PLACE_KV_PREFIX = "p9:";
 
 function parseBundleIds(raw) {
     const parts = String(raw || "").split(",").map((s) => s.trim()).filter(Boolean);
@@ -280,7 +282,15 @@ export default {
                 "User-Agent": request.headers.get("User-Agent") || "9-5-Edge/1.0",
             };
             if (clientIp) upstreamHeaders["CF-Connecting-IP"] = clientIp;
-            const upstreamRes = await fetch(ORIGIN + path, { method: "GET", headers: upstreamHeaders });
+            let upstreamRes;
+            try {
+                upstreamRes = await fetch(ORIGIN + path, { method: "GET", headers: upstreamHeaders });
+            } catch {
+                const errH = baseHeaders("application/json; charset=utf-8", "no-store");
+                applyApiCors(request, errH, false);
+                errH.set("Vary", "Origin");
+                return new Response(isHead ? null : JSON.stringify({ error: "Upstream unavailable" }), { status: 502, headers: errH });
+            }
             if (upstreamRes.status === 200) {
                 const bodyText = await upstreamRes.text();
                 const storeRes = new Response(bodyText, {
@@ -352,43 +362,39 @@ export default {
 
             const canonicalSearch = canonicalizeQuery(path, url.searchParams, isIcs);
             // Hash canonical path+query so KV keys stay fixed-length (67 bytes) and never hit KV's 512-byte key cap.
-            const kvKey = "v8:" + await sha256Hex(path + canonicalSearch);
+            const kvKey = KV_PREFIX + await sha256Hex(path + canonicalSearch);
             const cacheKey = new Request("https://cache.9-5.internal/" + kvKey, { method: "GET" });
+            const reqPlaceId = path === "/hours/place" ? (url.searchParams.get("placeId") || "").trim() : "";
+            const skipPersistentCache =
+                (isBundleIcs && bundleIds.some(isGooglePlaceId)) ||
+                (isIcs && !isBundleIcs && isGooglePlaceId(rawIcsId)) ||
+                (path === "/hours/place" && isGooglePlaceId(reqPlaceId));
 
-            const cachedRes = await edgeCache.match(cacheKey);
-            if (cachedRes) {
-                const h = new Headers(checkHeaders);
-                h.set("X-Hours-Cache", "EDGE");
-                return new Response(isHead ? null : cachedRes.body, { status: 200, headers: h });
-            }
-
-            const kvVal = await env.HOURS_KV.get(kvKey);
-            if (kvVal !== null) {
-                const storeRes = new Response(kvVal, {
-                    status: 200,
-                    headers: { "Content-Type": checkHeaders.get("Content-Type"), "Cache-Control": "public, max-age=86400" },
-                });
-                ctx.waitUntil(edgeCache.put(cacheKey, storeRes));
-                // Backfill `p8:<placeId>` on KV hits from earlier deploys so edge .ics synthesis & rich OG tags work immediately.
-                if (path === "/hours/place") {
-                    try {
-                        const parsed = JSON.parse(kvVal);
-                        const pid = parsed?.placeId;
-                        if (pid && isValidFeedId(pid) && !isGooglePlaceId(pid)) {
-                            const ttl = kvTtlForResponse(false, path, kvVal);
-                            ctx.waitUntil(env.HOURS_KV.put("p8:" + pid, kvVal, { expirationTtl: ttl }));
-                        }
-                    } catch { /* ignore */ }
+            if (!skipPersistentCache) {
+                const cachedRes = await edgeCache.match(cacheKey);
+                if (cachedRes) {
+                    const h = new Headers(checkHeaders);
+                    h.set("X-Hours-Cache", "EDGE");
+                    return new Response(isHead ? null : cachedRes.body, { status: 200, headers: h });
                 }
-                const h = new Headers(checkHeaders);
-                h.set("X-Hours-Cache", "KV");
-                return new Response(isHead ? null : kvVal, { status: 200, headers: h });
+
+                const kvVal = await env.HOURS_KV.get(kvKey);
+                if (kvVal !== null) {
+                    const storeRes = new Response(kvVal, {
+                        status: 200,
+                        headers: { "Content-Type": checkHeaders.get("Content-Type"), "Cache-Control": "public, max-age=86400" },
+                    });
+                    ctx.waitUntil(edgeCache.put(cacheKey, storeRes));
+                    const h = new Headers(checkHeaders);
+                    h.set("X-Hours-Cache", "KV");
+                    return new Response(isHead ? null : kvVal, { status: 200, headers: h });
+                }
             }
 
-            // Fast path: synthesize .ics directly at the Cloudflare Edge from cached place JSON (`p8:<id>`)
+            // Fast path: synthesize .ics directly at the Cloudflare Edge from cached place JSON (`p9:<id>`)
             // in <1ms without waking Firebase Cloud Functions or repeating upstream HERE/OSM lookups.
-            if (isBundleIcs && bundleIds.length > 0 && !bundleIds.some(isGooglePlaceId)) {
-                const rawPlaces = await Promise.all(bundleIds.map((id) => env.HOURS_KV.get("p8:" + id)));
+            if (isBundleIcs && bundleIds.length > 0 && !skipPersistentCache) {
+                const rawPlaces = await Promise.all(bundleIds.map((id) => env.HOURS_KV.get(PLACE_KV_PREFIX + id)));
                 if (rawPlaces.every(Boolean)) {
                     try {
                         const tzParam = normText(url.searchParams.get("tz"), 64, false);
@@ -437,8 +443,8 @@ export default {
                         }
                     } catch { /* fall through to origin */ }
                 }
-            } else if (isIcs && rawIcsId && !isGooglePlaceId(rawIcsId)) {
-                const placeJson = await env.HOURS_KV.get("p8:" + rawIcsId);
+            } else if (isIcs && rawIcsId && !skipPersistentCache) {
+                const placeJson = await env.HOURS_KV.get(PLACE_KV_PREFIX + rawIcsId);
                 if (placeJson) {
                     try {
                         const ics = buildEdgeIcsFromPlace(JSON.parse(placeJson), rawIcsId, url.searchParams);
@@ -464,14 +470,22 @@ export default {
             };
             if (clientIp) upstreamHeaders["CF-Connecting-IP"] = clientIp;
 
-            const upstreamRes = await fetch(ORIGIN + path + canonicalSearch, {
-                method: "GET",
-                headers: upstreamHeaders,
-            });
+            let upstreamRes;
+            try {
+                upstreamRes = await fetch(ORIGIN + path + canonicalSearch, {
+                    method: "GET",
+                    headers: upstreamHeaders,
+                });
+            } catch {
+                const errH = baseHeaders(isIcs ? "text/plain; charset=utf-8" : "application/json; charset=utf-8", "no-store");
+                applyApiCors(request, errH, isIcs);
+                const errBody = isIcs ? "Upstream unavailable" : JSON.stringify({ error: "Upstream unavailable" });
+                return new Response(isHead ? null : errBody, { status: 502, headers: errH });
+            }
             if (upstreamRes.status === 200) {
                 const bodyText = await upstreamRes.text();
                 const hoursSource = (upstreamRes.headers.get("X-Hours-Source") || "").toLowerCase();
-                const isGoogleContent = path !== "/hours/resolve" && hoursSource === "google";
+                const isGoogleContent = path !== "/hours/resolve" && (skipPersistentCache || hoursSource === "google");
                 if (!isGoogleContent) {
                     const ttl = kvTtlForResponse(isIcs, path, bodyText);
                     ctx.waitUntil(env.HOURS_KV.put(kvKey, bodyText, { expirationTtl: ttl }));
@@ -487,11 +501,11 @@ export default {
                             const parsed = JSON.parse(bodyText);
                             const pid = parsed?.placeId;
                             if (pid && isValidFeedId(pid) && !isGooglePlaceId(pid)) {
-                                ctx.waitUntil(env.HOURS_KV.put("p8:" + pid, bodyText, { expirationTtl: ttl }));
+                                ctx.waitUntil(env.HOURS_KV.put(PLACE_KV_PREFIX + pid, bodyText, { expirationTtl: ttl }));
                                 const pidCanonical = `/hours/place?placeId=${encodeURIComponent(pid)}`;
                                 if (path + canonicalSearch !== pidCanonical) {
                                     ctx.waitUntil((async () => {
-                                        const pidKvKey = "v8:" + await sha256Hex(pidCanonical);
+                                        const pidKvKey = KV_PREFIX + await sha256Hex(pidCanonical);
                                         await env.HOURS_KV.put(pidKvKey, bodyText, { expirationTtl: ttl });
                                     })());
                                 }
@@ -525,7 +539,15 @@ export default {
                 return new Response(isHead ? null : hit.body, { status: hit.status, headers: outH });
             }
             const originUrl = ORIGIN + path + (hasVer ? `?v=${ver}` : "");
-            const res = await fetch(originUrl, { method: "GET", headers: { "Cache-Control": "no-cache" } });
+            let res;
+            try {
+                res = await fetch(originUrl, { method: "GET", headers: { "Cache-Control": "no-cache" } });
+            } catch {
+                return new Response(isHead ? null : "Upstream unavailable", {
+                    status: 502,
+                    headers: baseHeaders("text/plain; charset=utf-8", "no-store"),
+                });
+            }
             if (res.status === 200) {
                 const body = await res.arrayBuffer();
                 const outH = new Headers(res.headers);
@@ -549,7 +571,15 @@ export default {
             let cacheState = "EDGE";
             if (!htmlRes) {
                 cacheState = "MISS";
-                const originRes = await fetch(ORIGIN + "/index.html", { method: "GET" });
+                let originRes;
+                try {
+                    originRes = await fetch(ORIGIN + "/index.html", { method: "GET", headers: { "Cache-Control": "no-cache" } });
+                } catch {
+                    return new Response(isHead ? null : "Upstream unavailable", {
+                        status: 502,
+                        headers: baseHeaders("text/plain; charset=utf-8", "no-store"),
+                    });
+                }
                 if (originRes.status === 200) {
                     const htmlText = await originRes.text();
                     const storeH = new Headers(originRes.headers);
@@ -576,7 +606,7 @@ export default {
             if (qBundle.length >= 2) {
                 const names = [];
                 if (env.HOURS_KV) {
-                    const raws = await Promise.all(qBundle.map((id) => env.HOURS_KV.get("p8:" + id)));
+                    const raws = await Promise.all(qBundle.map((id) => env.HOURS_KV.get(PLACE_KV_PREFIX + id)));
                     for (const raw of raws) {
                         if (!raw) continue;
                         try {
@@ -598,9 +628,9 @@ export default {
             }
             if (qName || (qPlace && isValidFeedId(qPlace))) {
                 let place = null;
-                if (qPlace && isValidFeedId(qPlace) && env.HOURS_KV) {
+                if (qPlace && isValidFeedId(qPlace) && !isGooglePlaceId(qPlace) && env.HOURS_KV) {
                     try {
-                        const raw = await env.HOURS_KV.get("p8:" + qPlace);
+                        const raw = await env.HOURS_KV.get(PLACE_KV_PREFIX + qPlace);
                         if (raw) place = JSON.parse(raw);
                     } catch { /* ignore */ }
                 }
@@ -634,7 +664,15 @@ export default {
             if (v) fwdHeaders.set(h, v);
         }
         if (clientIp) fwdHeaders.set("CF-Connecting-IP", clientIp);
-        const res = await fetch(ORIGIN + path + url.search, { method: request.method, headers: fwdHeaders, redirect: "manual" });
+        let res;
+        try {
+            res = await fetch(ORIGIN + path + url.search, { method: request.method, headers: fwdHeaders, redirect: "manual" });
+        } catch {
+            return new Response(isHead ? null : "Upstream unavailable", {
+                status: 502,
+                headers: baseHeaders("text/plain; charset=utf-8", "no-store"),
+            });
+        }
         const outHeaders = new Headers(res.headers);
         if (path === "/sw.js" || path === "/config.js") {
             outHeaders.set("Cache-Control", "no-cache");

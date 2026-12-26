@@ -260,6 +260,10 @@
         .actions button.primary { background: var(--accent); color: var(--on-accent); }
         .actions button:hover { border-color: var(--accent-hover); }
         .actions button.primary:hover { background: var(--accent-hover); }
+        .actions button:disabled { opacity: .55; cursor: wait; }
+        .sub-actions { margin-top: 10px; text-align: center; }
+        .sub-actions button, .note a { background: none; border: 0; padding: 0; font: inherit; font-size: 12px;
+            color: var(--accent); text-decoration: underline; cursor: pointer; }
         .note { color: var(--muted); font-size: 12px; margin: 12px 0 0; }
         .error { color: #d93025; }
     `;
@@ -344,29 +348,61 @@
         const note = el("p", { class: "note" }, subscribe
             ? "Adds weekly events marked as Free (won't block your schedule)."
             : "Downloads an .ics file with weekly Free events. Apple: open the file to add it to Calendar. Google: choose the file under Import.");
+        let busy = false;
+        const appleBtn = el("button", { onclick: () => run("apple") }, "Apple Calendar");
+        const googleBtn = el("button", { class: "primary", onclick: () => run("google") }, "Google Calendar");
+        const downloadLocal = () => {
+            const tz = subscribe
+                ? Intl.DateTimeFormat().resolvedOptions().timeZone
+                : tzInput.value.trim();
+            if (!HC.isValidTimeZone(tz)) throw new Error(`Unknown time zone "${tz}"`);
+            downloadIcs(buildFile(place, tz, holidaySelect.value), `${HC.slugify(place.name)}-hours.ics`);
+            note.className = "note";
+            note.textContent = "Downloaded .ics file.";
+        };
+        const setBusy = (next) => {
+            busy = next;
+            appleBtn.disabled = next;
+            googleBtn.disabled = next;
+        };
 
         const run = async (target) => {
+            if (busy) return;
             note.className = "note";
             const holidays = holidaySelect.value;
             try {
                 if (subscribe) {
+                    setBusy(true);
                     note.textContent = "Looking up place…";
                     const feed = await resolveFeed(place, holidays);
-                    if (target === "apple") location.href = feed.webcal;
-                    else window.open(`https://calendar.google.com/calendar/r?cid=${encodeURIComponent(feed.webcal)}`, "_blank", "noopener,noreferrer");
-                    note.textContent = "Opened your calendar app.";
+                    if (target === "apple") {
+                        location.href = feed.webcal;
+                        note.textContent = "Opened Apple Calendar.";
+                    } else {
+                        const gUrl = `https://calendar.google.com/calendar/r?cid=${encodeURIComponent(feed.webcal)}`;
+                        const win = window.open(gUrl, "_blank", "noopener,noreferrer");
+                        if (win) {
+                            note.textContent = "Opened Google Calendar.";
+                        } else {
+                            note.replaceChildren(
+                                "Pop-up blocked — ",
+                                el("a", { href: gUrl, target: "_blank", rel: "noopener noreferrer" }, "open Google Calendar ↗"),
+                                ".",
+                            );
+                        }
+                    }
                     return;
                 }
-                const tz = tzInput.value.trim();
-                if (!HC.isValidTimeZone(tz)) throw new Error(`Unknown time zone "${tz}"`);
-                downloadIcs(buildFile(place, tz, holidays), `${HC.slugify(place.name)}-hours.ics`);
+                downloadLocal();
                 if (target === "google") window.open(GOOGLE_IMPORT_URL, "_blank", "noopener,noreferrer");
                 note.textContent = target === "google"
                     ? "Downloaded. In the Google Calendar tab, choose the file under Import."
                     : "Downloaded. Open the file to add it to Apple Calendar.";
             } catch (err) {
                 note.className = "note error";
-                note.textContent = err.message;
+                note.textContent = `${err.message}. You can still download the .ics file below.`;
+            } finally {
+                setBusy(false);
             }
         };
 
@@ -374,9 +410,9 @@
             el("table", {}, ...rows),
             holidayField,
             tzField,
-            el("div", { class: "actions" },
-                el("button", { onclick: () => run("apple") }, "Apple Calendar"),
-                el("button", { class: "primary", onclick: () => run("google") }, "Google Calendar")),
+            el("div", { class: "actions" }, appleBtn, googleBtn),
+            subscribe ? el("div", { class: "sub-actions" },
+                el("button", { type: "button", onclick: () => { try { downloadLocal(); } catch (err) { note.className = "note error"; note.textContent = err.message; } } }, "Download .ics file")) : null,
             note);
     }
 

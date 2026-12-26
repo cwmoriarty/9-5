@@ -2,7 +2,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const HC = require("../hourscal");
-const { TtlCache, RateLimiter, DailyBudget } = require("../cache");
+const { TtlCache, getOrFetch, RateLimiter, DailyBudget } = require("../cache");
 
 test("sanitizeHttpsUrl rejects non-https, whitespace, CRLF, and control chars", () => {
     assert.equal(HC.sanitizeHttpsUrl("https://9-5.app/place?a=1"), "https://9-5.app/place?a=1");
@@ -96,4 +96,19 @@ test("clientIp rejects spoofed CF-Connecting-IP on direct origin requests", () =
         headers: { "cf-connecting-ip": "198.51.100.77", "fastly-client-ip": "172.64.12.9" },
         ip: "172.64.12.9",
     }), "198.51.100.77");
+});
+
+test("getOrFetch supports dynamic per-value TTLs so Google results never cache for 7 days", async () => {
+    const cache = new TtlCache(8);
+    const inflight = new Map();
+    const res = await getOrFetch(
+        cache,
+        inflight,
+        "k1",
+        (v) => (v.source === "google" ? 500 : 60000),
+        async () => ({ source: "google", name: "Test" }),
+    );
+    assert.equal(res.name, "Test");
+    const entry = cache.map.get("k1");
+    assert.ok(entry && entry.expires - Date.now() <= 600);
 });

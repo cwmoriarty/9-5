@@ -2,16 +2,16 @@
 // - Navigations: NetworkFirst with cached offline shell fallback
 // - Versioned static assets & icons: CacheFirst
 // - Non-bypassed /hours/place responses: StaleWhileRevalidate (bounded to 80 entries)
-const SHELL_CACHE = "nine-to-five-shell-v6";
+const SHELL_CACHE = "nine-to-five-shell-v7";
 const API_CACHE = "nine-to-five-api-v1";
 const MAX_API_ENTRIES = 80;
 const PRECACHE_URLS = [
     "/",
-    "./app.css?v=6",
-    "./hourscal.js?v=6",
-    "./app.mjs?v=6",
-    "./preview.mjs?v=6",
-    "./osm-hours.mjs?v=6",
+    "./app.css?v=7",
+    "./hourscal.js?v=7",
+    "./app.mjs?v=7",
+    "./preview.mjs?v=7",
+    "./osm-hours.mjs?v=7",
     "./manifest.webmanifest",
     "./favicon.svg",
     "./icon-192.png",
@@ -49,7 +49,8 @@ self.addEventListener("fetch", (event) => {
     if (request.method !== "GET") return;
     const url = new URL(request.url);
     if (url.origin !== self.location.origin) return;
-    if (url.pathname === "/sw.js" || url.pathname === "/hours/mapkit-token" || url.pathname.endsWith(".ics")) return;
+    if (url.pathname === "/sw.js" || url.pathname === "/config.js" || url.pathname.endsWith(".ics")) return;
+    if (url.pathname.startsWith("/hours/") && url.pathname !== "/hours/place") return;
 
     if (request.mode === "navigate") {
         event.respondWith(
@@ -61,23 +62,30 @@ self.addEventListener("fetch", (event) => {
                     }
                     return res;
                 })
-                .catch(() => caches.match("/")),
+                .catch(async () => (await caches.match("/")) || new Response("Offline", {
+                    status: 503,
+                    headers: { "Content-Type": "text/plain; charset=utf-8" },
+                })),
         );
         return;
     }
 
     if (url.pathname === "/hours/place") {
+        const reval = (async () => {
+            const cache = await caches.open(API_CACHE);
+            const res = await fetch(request);
+            // Respect X-Hours-Cache: BYPASS (Google Places ToS non-persistent policy).
+            if (res.ok && res.headers.get("X-Hours-Cache") !== "BYPASS") {
+                await cache.put(request, res.clone());
+                await trimCache(API_CACHE, MAX_API_ENTRIES);
+            }
+            return res;
+        })().catch(() => null);
+        event.waitUntil(reval);
         event.respondWith((async () => {
             const cache = await caches.open(API_CACHE);
             const cached = await cache.match(request);
-            const network = fetch(request).then((res) => {
-                // Respect X-Hours-Cache: BYPASS (Google Places ToS non-persistent policy).
-                if (res.ok && res.headers.get("X-Hours-Cache") !== "BYPASS") {
-                    cache.put(request, res.clone()).then(() => trimCache(API_CACHE, MAX_API_ENTRIES)).catch(() => {});
-                }
-                return res;
-            }).catch(() => null);
-            return cached || (await network) || new Response(JSON.stringify({ error: "Offline" }), {
+            return cached || (await reval) || new Response(JSON.stringify({ error: "Offline" }), {
                 status: 503,
                 headers: { "Content-Type": "application/json" },
             });
@@ -85,16 +93,14 @@ self.addEventListener("fetch", (event) => {
         return;
     }
 
-    if (url.pathname !== "/config.js") {
-        event.respondWith((async () => {
-            const cached = await caches.match(request);
-            if (cached) return cached;
-            const res = await fetch(request);
-            if (res.ok) {
-                const copy = res.clone();
-                caches.open(SHELL_CACHE).then((c) => c.put(request, copy)).catch(() => {});
-            }
-            return res;
-        })());
-    }
+    event.respondWith((async () => {
+        const cached = await caches.match(request);
+        if (cached) return cached;
+        const res = await fetch(request);
+        if (res.ok) {
+            const copy = res.clone();
+            caches.open(SHELL_CACHE).then((c) => c.put(request, copy)).catch(() => {});
+        }
+        return res;
+    })());
 });
