@@ -22,7 +22,7 @@ const GOOGLE_ID_RE = /^[A-Za-z0-9_-]{10,300}$/;
 const HERE_ID_RE = /^here:[A-Za-z0-9:_-]{8,240}$/;
 const OSM_ID_RE = /^osm-(?:node|way|relation)-\d{1,18}$/;
 const SAFE_TZ_RE = /^[A-Za-z0-9_+-]+(?:\/[A-Za-z0-9_+-]+)*$/;
-const STATIC_ASSET_RE = /^\/(?:(?:app|sunblock)\.css|(?:app|preview|osm-hours)\.mjs|(?:hourscal|config)\.js|manifest\.webmanifest|favicon\.(?:svg|ico)|apple-touch-icon\.png|icon-(?:192|512)\.png|og-card\.png)$/;
+const STATIC_ASSET_RE = /^\/(?:(?:app|sunblock)\.css|(?:app|preview|osm-hours)\.mjs|hourscal\.js|manifest\.webmanifest|favicon\.(?:svg|ico)|apple-touch-icon\.png|icon-(?:192|512)\.png|og-card\.png)$/;
 const STATIC_CACHE_VER = "s5";
 
 function parseBundleIds(raw) {
@@ -635,6 +635,9 @@ export default {
         if (clientIp) fwdHeaders.set("CF-Connecting-IP", clientIp);
         const res = await fetch(ORIGIN + path + url.search, { method: request.method, headers: fwdHeaders, redirect: "manual" });
         const outHeaders = new Headers(res.headers);
+        if (path === "/sw.js" || path === "/config.js") {
+            outHeaders.set("Cache-Control", "no-cache");
+        }
         outHeaders.set("Strict-Transport-Security", "max-age=31536000; includeSubDomains; preload");
         return new Response(res.body, { status: res.status, statusText: res.statusText, headers: outHeaders });
     },
