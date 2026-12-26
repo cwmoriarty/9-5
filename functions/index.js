@@ -130,20 +130,45 @@ function nameMatches(candidate, query) {
     return dice >= 0.75;
 }
 
+const OVERPASS_ENDPOINTS = [
+    "https://overpass.kumi.systems/api/interpreter",
+    "https://overpass-api.de/api/interpreter",
+];
+
+async function raceOverpass(query, timeoutMs) {
+    const controllers = [];
+    const body = new URLSearchParams({ data: query }).toString();
+    try {
+        return await Promise.any(OVERPASS_ENDPOINTS.map(async (endpoint) => {
+            const ctrl = new AbortController();
+            controllers.push(ctrl);
+            const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+            try {
+                const res = await fetch(endpoint, {
+                    method: "POST",
+                    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+                    body,
+                    signal: ctrl.signal,
+                });
+                if (!res.ok) throw new Error(`Overpass HTTP ${res.status}`);
+                return await res.json();
+            } finally {
+                clearTimeout(timer);
+            }
+        }));
+    } finally {
+        for (const c of controllers) {
+            try { c.abort(); } catch { /* ignore */ }
+        }
+    }
+}
+
 async function lookupOsmPlace({ name, lat, lng }) {
     if (!name || !Number.isFinite(lat) || !Number.isFinite(lng)) return null;
-    const query = `[out:json][timeout:3];nwr(around:60,${lat.toFixed(6)},${lng.toFixed(6)})["name"]["opening_hours"];out tags center 10;`;
-    // Ask both public mirrors at once and use whichever answers first (max ~2.2s), so a slow
-    // mirror never delays the HERE / Google steps for long.
+    const query = `[out:json][timeout:2];nwr(around:60,${lat.toFixed(6)},${lng.toFixed(6)})["name"]["opening_hours"];out tags center 10;`;
     let data;
     try {
-        data = await Promise.any(["https://overpass.kumi.systems/api/interpreter", "https://overpass-api.de/api/interpreter"]
-            .map((endpoint) => fetchJson(endpoint, {
-                method: "POST",
-                headers: { "Content-Type": "application/x-www-form-urlencoded" },
-                body: new URLSearchParams({ data: query }).toString(),
-                timeoutMs: 2200,
-            })));
+        data = await raceOverpass(query, 1200);
     } catch {
         return null;
     }
@@ -163,14 +188,28 @@ async function lookupOsmPlace({ name, lat, lng }) {
         const osmId = `osm-${el.type || "node"}-${el.id}`;
         const eLat = el.lat ?? el.center?.lat;
         const eLng = el.lon ?? el.center?.lon;
+        const url = googleSearchUrl(elName, address);
+        const pLat = Number.isFinite(eLat) ? eLat : null;
+        const pLng = Number.isFinite(eLng) ? eLng : null;
+        // Seed detailsCache so an immediate .ics subscription or placeId lookup avoids a second Overpass hit.
+        detailsCache.set(osmId, {
+            id: osmId,
+            name: elName,
+            address,
+            url,
+            lat: pLat,
+            lng: pLng,
+            days: parsed.days,
+            publicHoliday: parsed.publicHoliday,
+        }, DETAILS_TTL_MS);
         return {
             feedId: osmId,
             placeId: osmId,
             name: elName,
             address,
-            url: googleSearchUrl(elName, address),
-            lat: Number.isFinite(eLat) ? eLat : null,
-            lng: Number.isFinite(eLng) ? eLng : null,
+            url,
+            lat: pLat,
+            lng: pLng,
             timeZone: "",
             utcOffsetMinutes: null,
             businessStatus: "OPERATIONAL",
@@ -186,16 +225,10 @@ async function getOsmDetailsById(osmId, timeZone = "UTC") {
     if (!m) return null;
     const base = await getOrFetch(detailsCache, inFlightDetails, osmId, DETAILS_TTL_MS, async () => {
         const [, kind, numId] = m;
-        const query = `[out:json][timeout:5];${kind}(${numId});out tags center;`;
+        const query = `[out:json][timeout:4];${kind}(${numId});out tags center;`;
         let data;
         try {
-            data = await Promise.any(["https://overpass.kumi.systems/api/interpreter", "https://overpass-api.de/api/interpreter"]
-                .map((endpoint) => fetchJson(endpoint, {
-                    method: "POST",
-                    headers: { "Content-Type": "application/x-www-form-urlencoded" },
-                    body: new URLSearchParams({ data: query }).toString(),
-                    timeoutMs: 4500,
-                })));
+            data = await raceOverpass(query, 3500);
         } catch {
             return null;
         }
@@ -313,7 +346,23 @@ async function lookupHerePlace({ name, address, lat, lng, nearLat = NaN, nearLng
         if (hasExactCoords && Number.isFinite(item.distance) && item.distance > 250) continue;
         if ((name || rawQuery) && !hereTitleMatchesQuery(item.title, name, rawQuery || (address ? "" : name))) continue;
         const model = hereItemToModel(item);
-        if (model) return model;
+        if (model) {
+            if (model.feedId) {
+                // Seed detailsCache so subscribing to .ics right after viewing never triggers a second HERE call.
+                detailsCache.set(model.feedId, {
+                    id: model.feedId,
+                    name: model.name,
+                    address: model.address,
+                    url: model.url,
+                    lat: model.lat,
+                    lng: model.lng,
+                    timeZone: model.timeZone || HC.offsetToTimeZone(model.utcOffsetMinutes),
+                    utcOffsetMinutes: model.utcOffsetMinutes,
+                    days: model.days,
+                }, DETAILS_TTL_MS);
+            }
+            return model;
+        }
     }
     return null;
 }
@@ -512,17 +561,26 @@ function modelToIcs(model, { now = new Date(), holidays = "" } = {}) {
         ? model.timeZone
         : HC.offsetToTimeZone(model.utcOffsetMinutes);
     const id = model.id || model.placeId || "";
+    const normHol = normalizeHolidaysParam(holidays);
+    const feedQs = new URLSearchParams();
+    if (OSM_ID_RE.test(id) && timeZone && timeZone !== "UTC") feedQs.set("tz", timeZone);
+    if (normHol) feedQs.set("holidays", normHol);
+    const feedQuery = feedQs.toString();
+    const feedUrl = id ? `https://9-5.app/hours/${encodeURIComponent(id)}.ics${feedQuery ? `?${feedQuery}` : ""}` : "";
     return HC.buildIcs({
         name: model.name,
         address: model.address,
         url: model.url,
         siteUrl: sitePlaceUrl(model.name, id),
+        feedUrl,
+        lat: model.lat,
+        lng: model.lng,
         days: model.days,
         timeZone,
         key: id,
         now,
         refresh: "PT12H",
-        holidays: normalizeHolidaysParam(holidays),
+        holidays: normHol,
         publicHoliday: model.publicHoliday,
     });
 }

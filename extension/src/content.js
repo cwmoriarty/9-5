@@ -193,6 +193,8 @@
             name: place.name,
             address: place.address,
             url: place.url,
+            lat: place.lat,
+            lng: place.lng,
             days: place.week.days,
             timeZone,
             key: place.ftid || `${place.name}|${place.address}`,

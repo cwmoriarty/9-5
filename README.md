@@ -22,9 +22,11 @@ public/               Static site (Firebase Hosting + GitHub Pages dev preview)
   preview.mjs         Pure calendar layout and DST-aware time zone helpers
   osm-hours.mjs       ES-module re-export of hourscal.js OSM opening_hours parser
   hourscal.js         Synced copy of functions/hourscal.js (npm run sync)
-  app.css             Split/mobile layout on top of sunblock.css
+  app.css             Self-contained vintage timetable & split/mobile stylesheet
+  og-card.png         1200×630 Open Graph share card
 cloudflare/
-  worker.js           Edge proxy for 9-5.app (Edge Cache + 30-day KV HOURS_KV)
+  worker.js           Edge proxy for 9-5.app (Edge Cache, KV, edge .ics synthesis, dynamic OG tags)
+  hourscal.js         Synced copy of functions/hourscal.js for zero-origin edge .ics generation
   wrangler.jsonc      Wrangler deploy config for worker nine-to-five
 functions/            Firebase Cloud Functions v2 (Node 22, us-central1)
   hourscal.js         Canonical hours parser, US holiday calculator, and .ics builder
@@ -76,4 +78,4 @@ Pushes to `main` also deploy the dev preview to GitHub Pages via [.github/workfl
 
 - The Google Maps extension expects English day names and the English "Nearby" button label.
 - Holiday presets cover US federal holidays (plus OpenStreetMap `PH` rules when present).
-- Generated `.ics` feeds use `TZID` with IANA zone names (and trailing `Z` for UTC) without embedded `VTIMEZONE` blocks; Apple Calendar and Google Calendar both accept this.
+- Generated `.ics` feeds include synthesized RFC 5545 `VTIMEZONE` definitions (with DST transitions), RFC 7986 `COLOR`/`NAME`/`SOURCE`, and Apple Maps `GEO`/`X-APPLE-STRUCTURED-LOCATION` cards when coordinates are available.

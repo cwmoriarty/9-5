@@ -1,5 +1,8 @@
 // Cloudflare Edge Worker serving https://9-5.app and https://www.9-5.app
-// Provides two-tier caching (Edge Cache API + 30-day Workers KV `HOURS_KV`) in front of Firebase.
+// Provides Edge Cache + 30-day Workers KV `HOURS_KV`, edge-generated RFC 5545 .ics feeds,
+// edge-cached static assets, and dynamic Open Graph metadata for shared place links.
+import HC from "./hourscal.js";
+
 const ORIGIN = "https://hours-calendar-516220.web.app";
 const ALLOWED_ORIGINS = new Set([
     "https://9-5.app",
@@ -13,6 +16,14 @@ const ALLOWED_ORIGINS = new Set([
     "http://127.0.0.1:8791",
     "http://localhost:8791",
 ]);
+
+const OSM_ICS_PATH_RE = /^\/hours\/osm-(?:node|way|relation)-\d{1,18}\.ics$/;
+const GOOGLE_ID_RE = /^[A-Za-z0-9_-]{10,300}$/;
+const HERE_ID_RE = /^here:[A-Za-z0-9:_-]{8,240}$/;
+const OSM_ID_RE = /^osm-(?:node|way|relation)-\d{1,18}$/;
+const SAFE_TZ_RE = /^[A-Za-z0-9_+-]+(?:\/[A-Za-z0-9_+-]+)*$/;
+const STATIC_ASSET_RE = /^\/(?:(?:app|sunblock)\.css|(?:app|preview|osm-hours)\.mjs|(?:hourscal|config)\.js|favicon\.(?:svg|ico)|apple-touch-icon\.png|og-card\.png)$/;
+const STATIC_CACHE_VER = "s2";
 
 function baseHeaders(contentType, cacheControl) {
     return new Headers({
@@ -41,12 +52,6 @@ function applyApiCors(request, headers, isPublicIcs) {
     }
     return false;
 }
-
-const OSM_ICS_PATH_RE = /^\/hours\/osm-(?:node|way|relation)-\d{1,18}\.ics$/;
-const GOOGLE_ID_RE = /^[A-Za-z0-9_-]{10,300}$/;
-const HERE_ID_RE = /^here:[A-Za-z0-9:_-]{8,240}$/;
-const OSM_ID_RE = /^osm-(?:node|way|relation)-\d{1,18}$/;
-const SAFE_TZ_RE = /^[A-Za-z0-9_+-]+(?:\/[A-Za-z0-9_+-]+)*$/;
 
 function isValidFeedId(id) {
     return Boolean(id) && (OSM_ID_RE.test(id) || HERE_ID_RE.test(id) || GOOGLE_ID_RE.test(id));
@@ -132,6 +137,73 @@ function kvTtlForResponse(isIcs, path, bodyText) {
     return 30 * 86400;
 }
 
+function sitePlaceUrl(name, placeId) {
+    const qs = new URLSearchParams();
+    if (name) qs.set("name", name);
+    if (placeId) qs.set("place", placeId);
+    const q = qs.toString();
+    return q ? `https://9-5.app/?${q}` : "https://9-5.app/";
+}
+
+function buildEdgeIcsFromPlace(place, rawId, searchParams) {
+    if (!place || !Array.isArray(place.days)) return null;
+    const isOsm = OSM_ID_RE.test(rawId);
+    const requestedTz = isOsm ? normText(searchParams.get("tz"), 64, false) : "";
+    const timeZone = HC.isValidTimeZone(requestedTz)
+        ? requestedTz
+        : (HC.isValidTimeZone(place.timeZone)
+            ? place.timeZone
+            : HC.offsetToTimeZone(place.utcOffsetMinutes));
+    const holRaw = normText(searchParams.get("holidays"), 16, true);
+    const holidays = holRaw === "major" || holRaw === "us" || holRaw === "none" ? holRaw : "";
+    const feedQs = new URLSearchParams();
+    if (isOsm && timeZone && timeZone !== "UTC") feedQs.set("tz", timeZone);
+    if (holidays) feedQs.set("holidays", holidays);
+    const feedQuery = feedQs.toString();
+    const feedUrl = `https://9-5.app/hours/${encodeURIComponent(rawId)}.ics${feedQuery ? `?${feedQuery}` : ""}`;
+    return HC.buildIcs({
+        name: place.name,
+        address: place.address,
+        url: place.url,
+        siteUrl: sitePlaceUrl(place.name, rawId),
+        feedUrl,
+        lat: place.lat,
+        lng: place.lng,
+        days: place.days.map((r) => (r == null ? undefined : r)),
+        timeZone,
+        key: rawId,
+        refresh: "PT12H",
+        holidays,
+        publicHoliday: place.publicHoliday,
+    });
+}
+
+function rewriteShareMeta(response, { title, description, pageUrl }) {
+    return new HTMLRewriter()
+        .on("title", {
+            element(el) { el.setInnerContent(title); },
+        })
+        .on('meta[name="description"]', {
+            element(el) { el.setAttribute("content", description); },
+        })
+        .on('meta[property="og:title"]', {
+            element(el) { el.setAttribute("content", title); },
+        })
+        .on('meta[property="og:description"]', {
+            element(el) { el.setAttribute("content", description); },
+        })
+        .on('meta[property="og:url"]', {
+            element(el) { el.setAttribute("content", pageUrl); },
+        })
+        .on('meta[name="twitter:title"]', {
+            element(el) { el.setAttribute("content", title); },
+        })
+        .on('meta[name="twitter:description"]', {
+            element(el) { el.setAttribute("content", description); },
+        })
+        .transform(response);
+}
+
 export default {
     async fetch(request, env, ctx) {
         const url = new URL(request.url);
@@ -158,6 +230,8 @@ export default {
         }
 
         const clientIp = request.headers.get("CF-Connecting-IP") || "";
+        const edgeCache = caches.default;
+        const isHead = request.method === "HEAD";
 
         // Edge-cache short-lived MapKit JWTs per allowed Origin (25 min) to avoid hitting Cloud Functions on every page load.
         if (path === "/hours/mapkit-token" && (request.method === "GET" || request.method === "HEAD")) {
@@ -168,9 +242,7 @@ export default {
             h.set("Vary", "Origin");
             const reqOrigin = request.headers.get("Origin");
             const tokenOrigin = reqOrigin && ALLOWED_ORIGINS.has(reqOrigin) ? reqOrigin : "https://9-5.app";
-            const edgeCache = caches.default;
             const cacheKey = new Request("https://cache.9-5.internal/v3/mapkit-token/" + encodeURIComponent(tokenOrigin), { method: "GET" });
-            const isHead = request.method === "HEAD";
 
             const cached = await edgeCache.match(cacheKey);
             if (cached) {
@@ -211,14 +283,14 @@ export default {
                 return new Response(JSON.stringify({ error: "Origin not allowed" }), { status: 403, headers: checkHeaders });
             }
 
-            // Reject obviously invalid API queries at the edge before burning KV reads or Cloud Function invocations.
+            // Reject invalid API queries at the edge before burning KV reads or Cloud Function invocations.
+            let rawIcsId = "";
             if (isIcs) {
                 const m = /^\/hours\/([^/]+)\.ics$/.exec(path);
-                let rawId = "";
                 if (m) {
-                    try { rawId = decodeURIComponent(m[1]); } catch { rawId = ""; }
+                    try { rawIcsId = decodeURIComponent(m[1]); } catch { rawIcsId = ""; }
                 }
-                if (!isValidFeedId(rawId)) {
+                if (!isValidFeedId(rawIcsId)) {
                     const errH = baseHeaders("text/plain; charset=utf-8", "no-store");
                     applyApiCors(request, errH, true);
                     return new Response("Not Found", { status: 404, headers: errH });
@@ -249,8 +321,6 @@ export default {
             // Hash canonical path+query so KV keys stay fixed-length (67 bytes) and never hit KV's 512-byte key cap.
             const kvKey = "v8:" + await sha256Hex(path + canonicalSearch);
             const cacheKey = new Request("https://cache.9-5.internal/" + kvKey, { method: "GET" });
-            const edgeCache = caches.default;
-            const isHead = request.method === "HEAD";
 
             const cachedRes = await edgeCache.match(cacheKey);
             if (cachedRes) {
@@ -269,6 +339,28 @@ export default {
                 const h = new Headers(checkHeaders);
                 h.set("X-Hours-Cache", "KV");
                 return new Response(isHead ? null : kvVal, { status: 200, headers: h });
+            }
+
+            // Fast path: synthesize .ics directly at the Cloudflare Edge from cached place JSON (`p8:<id>`)
+            // in <1ms without waking Firebase Cloud Functions or repeating upstream HERE/OSM lookups.
+            if (isIcs && rawIcsId) {
+                const placeJson = await env.HOURS_KV.get("p8:" + rawIcsId);
+                if (placeJson) {
+                    try {
+                        const ics = buildEdgeIcsFromPlace(JSON.parse(placeJson), rawIcsId, url.searchParams);
+                        if (ics) {
+                            ctx.waitUntil(env.HOURS_KV.put(kvKey, ics, { expirationTtl: 7 * 86400 }));
+                            const storeRes = new Response(ics, {
+                                status: 200,
+                                headers: { "Content-Type": checkHeaders.get("Content-Type"), "Cache-Control": "public, max-age=86400" },
+                            });
+                            ctx.waitUntil(edgeCache.put(cacheKey, storeRes));
+                            const h = new Headers(checkHeaders);
+                            h.set("X-Hours-Cache", "EDGE-GEN");
+                            return new Response(isHead ? null : ics, { status: 200, headers: h });
+                        }
+                    } catch { /* fall through to origin */ }
+                }
             }
 
             const upstreamHeaders = {
@@ -291,6 +383,25 @@ export default {
                     headers: { "Content-Type": checkHeaders.get("Content-Type"), "Cache-Control": "public, max-age=86400" },
                 });
                 ctx.waitUntil(edgeCache.put(cacheKey, storeRes));
+
+                // Dual-write by placeId so shared URLs (`?place=<id>`) and edge `.ics` generation hit KV instantly.
+                if (path === "/hours/place") {
+                    try {
+                        const parsed = JSON.parse(bodyText);
+                        const pid = parsed?.placeId;
+                        if (pid && isValidFeedId(pid)) {
+                            ctx.waitUntil(env.HOURS_KV.put("p8:" + pid, bodyText, { expirationTtl: ttl }));
+                            const pidCanonical = `/hours/place?placeId=${encodeURIComponent(pid)}`;
+                            if (path + canonicalSearch !== pidCanonical) {
+                                ctx.waitUntil((async () => {
+                                    const pidKvKey = "v8:" + await sha256Hex(pidCanonical);
+                                    await env.HOURS_KV.put(pidKvKey, bodyText, { expirationTtl: ttl });
+                                })());
+                            }
+                        }
+                    } catch { /* ignore */ }
+                }
+
                 const h = new Headers(checkHeaders);
                 h.set("X-Hours-Cache", "MISS");
                 return new Response(isHead ? null : bodyText, { status: 200, headers: h });
@@ -299,6 +410,90 @@ export default {
             applyApiCors(request, errHeaders, isIcs);
             errHeaders.set("Strict-Transport-Security", "max-age=31536000; includeSubDomains; preload");
             return new Response(isHead ? null : upstreamRes.body, { status: upstreamRes.status, headers: errHeaders });
+        }
+
+        // Edge-cache static assets (CSS, JS, MJS, icons) so browser loads run at <10ms edge latency.
+        if ((request.method === "GET" || request.method === "HEAD") && STATIC_ASSET_RE.test(path)) {
+            const edgeTtl = /\.(?:svg|png|ico)$/.test(path) ? 604800 : 300;
+            const staticCacheKey = new Request(`https://cache.9-5.internal/${STATIC_CACHE_VER}${path}`, { method: "GET" });
+            const hit = await edgeCache.match(staticCacheKey);
+            if (hit) {
+                const outH = new Headers(hit.headers);
+                outH.set("Strict-Transport-Security", "max-age=31536000; includeSubDomains; preload");
+                outH.set("X-Hours-Cache", "EDGE");
+                return new Response(isHead ? null : hit.body, { status: hit.status, headers: outH });
+            }
+            const res = await fetch(ORIGIN + path, { method: "GET" });
+            if (res.status === 200) {
+                const body = await res.arrayBuffer();
+                const outH = new Headers(res.headers);
+                outH.set("Strict-Transport-Security", "max-age=31536000; includeSubDomains; preload");
+                outH.set("X-Hours-Cache", "MISS");
+                const storeH = new Headers(res.headers);
+                storeH.set("Cache-Control", `public, max-age=${edgeTtl}`);
+                ctx.waitUntil(edgeCache.put(staticCacheKey, new Response(body, { status: 200, headers: storeH })));
+                return new Response(isHead ? null : body, { status: 200, headers: outH });
+            }
+            const outH = new Headers(res.headers);
+            outH.set("Strict-Transport-Security", "max-age=31536000; includeSubDomains; preload");
+            return new Response(isHead ? null : res.body, { status: res.status, headers: outH });
+        }
+
+        // Edge-cached HTML shell for `/` with dynamic Open Graph metadata for shared `?name=...&place=...` links.
+        if ((request.method === "GET" || request.method === "HEAD") && (path === "/" || path === "/index.html")) {
+            const htmlCacheKey = new Request(`https://cache.9-5.internal/${STATIC_CACHE_VER}/index.html`, { method: "GET" });
+            let htmlRes = await edgeCache.match(htmlCacheKey);
+            let cacheState = "EDGE";
+            if (!htmlRes) {
+                cacheState = "MISS";
+                const originRes = await fetch(ORIGIN + "/index.html", { method: "GET" });
+                if (originRes.status === 200) {
+                    const htmlText = await originRes.text();
+                    const storeH = new Headers(originRes.headers);
+                    storeH.set("Cache-Control", "public, max-age=120");
+                    ctx.waitUntil(edgeCache.put(htmlCacheKey, new Response(htmlText, { status: 200, headers: storeH })));
+                    const outH = new Headers(originRes.headers);
+                    outH.set("Cache-Control", "no-cache");
+                    htmlRes = new Response(htmlText, { status: 200, headers: outH });
+                } else {
+                    const outH = new Headers(originRes.headers);
+                    outH.set("Strict-Transport-Security", "max-age=31536000; includeSubDomains; preload");
+                    return new Response(isHead ? null : originRes.body, { status: originRes.status, headers: outH });
+                }
+            }
+
+            const outHeaders = new Headers(htmlRes.headers);
+            outHeaders.set("Cache-Control", "no-cache");
+            outHeaders.set("Strict-Transport-Security", "max-age=31536000; includeSubDomains; preload");
+            outHeaders.set("X-Hours-Cache", cacheState);
+
+            const qName = normText(url.searchParams.get("name"), 140, false);
+            const qPlace = normText(url.searchParams.get("place"), 300, false);
+            if (qName || (qPlace && isValidFeedId(qPlace))) {
+                let place = null;
+                if (qPlace && isValidFeedId(qPlace) && env.HOURS_KV) {
+                    try {
+                        const raw = await env.HOURS_KV.get("p8:" + qPlace);
+                        if (raw) place = JSON.parse(raw);
+                    } catch { /* ignore */ }
+                }
+                const displayName = HC.clean(place?.name || qName);
+                if (displayName) {
+                    const compact = place?.days ? HC.formatCompactWeek(place.days.map((r) => (r == null ? undefined : r))) : "";
+                    const addr = place?.address ? ` · ${place.address}` : "";
+                    const title = `${displayName} — Opening Hours (9–5)`;
+                    const description = compact
+                        ? `${compact}${addr}. Add weekly Free opening hours to Apple Calendar or Google Calendar.`
+                        : `Add ${displayName}'s weekly opening hours to Apple Calendar or Google Calendar without blocking your schedule.`;
+                    const rewritten = rewriteShareMeta(new Response(htmlRes.body, { status: 200, headers: outHeaders }), {
+                        title,
+                        description: description.slice(0, 240),
+                        pageUrl: sitePlaceUrl(displayName, qPlace && isValidFeedId(qPlace) ? qPlace : ""),
+                    });
+                    return isHead ? new Response(null, { status: 200, headers: outHeaders }) : rewritten;
+                }
+            }
+            return new Response(isHead ? null : htmlRes.body, { status: 200, headers: outHeaders });
         }
 
         const fwdHeaders = new Headers();

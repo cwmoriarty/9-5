@@ -7,16 +7,25 @@
   <meta name="color-scheme" content="light dark">
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-eval' 'wasm-unsafe-eval' blob: https://cdn.apple-mapkit.com https://*.apple-mapkit.com https://maps.googleapis.com https://unpkg.com/leaflet@1.9.4/ https://static.cloudflareinsights.com; style-src 'self' 'unsafe-inline' https://cdn.apple-mapkit.com https://*.apple-mapkit.com https://fonts.googleapis.com https://unpkg.com/leaflet@1.9.4/; img-src 'self' data: blob: https://*.apple-mapkit.com https://*.ls.apple.com https://*.googleapis.com https://*.gstatic.com https://*.google.com https://*.googleusercontent.com https://tile.openstreetmap.org https://unpkg.com/leaflet@1.9.4/; font-src 'self' https://fonts.gstatic.com https://*.apple-mapkit.com; connect-src 'self' blob: https://*.apple-mapkit.com https://*.ls.apple.com https://*.googleapis.com https://*.gstatic.com https://*.google.com https://nominatim.openstreetmap.org https://overpass-api.de https://overpass.kumi.systems https://9-5.app https://hours-calendar-516220.web.app https://cloudflareinsights.com; worker-src 'self' blob: https://*.apple-mapkit.com; frame-src https://*.apple-mapkit.com; object-src 'none'; base-uri 'self'; form-action 'none'">
   <link rel="preconnect" href="https://cdn.apple-mapkit.com" crossorigin>
+  <link rel="preload" href="https://cdn.apple-mapkit.com/mk/5.x.x/mapkit.core.js" as="script" crossorigin>
+  <link rel="modulepreload" href="./preview.mjs">
+  <link rel="modulepreload" href="./osm-hours.mjs">
   <link rel="icon" href="./favicon.svg" type="image/svg+xml">
   <link rel="icon" href="./favicon.ico" sizes="32x32">
   <link rel="apple-touch-icon" href="./apple-touch-icon.png">
   <title>9–5 — Opening Hours Calendar</title>
-  <meta name="description" content="Pick a place on the map and add its opening hours to Apple Calendar or Google Calendar without marking you busy.">
+  <meta name="description" content="Pick any place on the map and add its weekly opening hours to Apple Calendar or Google Calendar without blocking your schedule.">
   <meta property="og:title" content="9–5 — Opening Hours Calendar">
-  <meta property="og:description" content="Add opening hours for any place to Apple Calendar or Google Calendar without marking you busy.">
+  <meta property="og:description" content="Add opening hours for any place to Apple Calendar or Google Calendar as Free weekly events.">
   <meta property="og:type" content="website">
-  <meta property="og:url" content="https://9-5.app">
-  <link rel="stylesheet" href="./sunblock.css">
+  <meta property="og:url" content="https://9-5.app/">
+  <meta property="og:image" content="https://9-5.app/og-card.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="9–5 — Opening Hours Calendar">
+  <meta name="twitter:description" content="Add opening hours for any place to Apple Calendar or Google Calendar as Free weekly events.">
+  <meta name="twitter:image" content="https://9-5.app/og-card.png">
   <link rel="stylesheet" href="./app.css">
   <!-- config.js is generated at deploy time (scripts/write-config.mjs) and is not in git. -->
   <script defer src="./config.js"></script>
@@ -27,20 +36,27 @@
   <div class="split">
     <main class="centered">
       <header class="site-header">
-        <h1>
-          9–5
-          <button type="button" id="clockToggle" class="sun-toggle" aria-expanded="false" aria-controls="urlBoxContainer" aria-label="Toggle direct calendar URL">🕘</button>
-        </h1>
-        <div class="location-bar">
-          <span>Opening hours calendar for</span>
-          <button type="button" id="placeTrigger" class="city-trigger" aria-label="Search for a different place">
-            <span id="placeLabel">a place</span>
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="m6 9 6 6 6-6"/>
-            </svg>
-          </button>
+        <div class="masthead">
+          <h1>
+            <span class="wordmark">9–5</span>
+            <button type="button" id="clockToggle" class="clock-toggle" aria-expanded="false" aria-controls="urlBoxContainer" aria-label="Toggle direct calendar URL" title="Direct calendar URL">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="12" cy="12" r="9"/>
+                <path d="M12 7v5l3 2.5"/>
+              </svg>
+            </button>
+          </h1>
+          <div class="location-bar">
+            <span class="location-prefix">Hours for</span>
+            <button type="button" id="placeTrigger" class="place-trigger" aria-label="Search for a different place">
+              <span id="placeLabel">a place</span>
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="m6 9 6 6 6-6"/>
+              </svg>
+            </button>
+          </div>
+          <p id="placeSubline" class="place-subline"></p>
         </div>
-        <p id="placeSubline" class="station-subline"></p>
         <dl id="weekHours" class="week-hours" aria-label="Weekly opening hours"></dl>
       </header>
 
@@ -50,11 +66,11 @@
           <input type="url" id="webCal" value="" readonly>
           <span class="copy-wrap">
             <button type="button" id="copyBtn" class="copy-btn">
-              <svg class="icon-copy" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <svg class="icon-copy" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <rect width="14" height="14" x="8" y="8" rx="2" ry="2"/>
                 <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>
               </svg>
-              <svg class="icon-check" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <svg class="icon-check" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M20 6 9 17l-5-5"/>
               </svg>
               <span>Copy URL</span>
@@ -64,15 +80,13 @@
         </div>
       </div>
 
-      <section class="apple-cal">
-        <h2 class="visually-hidden">Apple Calendar preview of opening hours</h2>
+      <section class="cal-sheet" aria-label="Weekly opening hours preview">
         <div class="cal-toolbar">
           <div class="cal-toolbar-left">
-            <span class="traffic-lights" aria-hidden="true">
-              <span class="tl tl-red"></span>
-              <span class="tl tl-yellow"></span>
-              <span class="tl tl-green"></span>
-            </span>
+            <svg class="cal-mark" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="3" y="4" width="18" height="18" rx="2"/>
+              <path d="M16 2v4M8 2v4M3 10h18"/>
+            </svg>
             <span id="calMonthTitle" class="cal-month-title">Calendar</span>
             <span id="calSyncStatus" class="cal-sync-status" data-state="synced">
               <span class="sync-dot" aria-hidden="true"></span>
@@ -106,7 +120,7 @@
               <span>Sample User Calendar</span>
             </label>
             <label class="cal-select-wrap" for="optHolidays">
-              <span>Holidays:</span>
+              <span>Holidays</span>
               <select id="optHolidays" class="cal-select">
                 <option value="">Regular hours</option>
                 <option value="major">Skip 6 major US holidays</option>
@@ -114,16 +128,30 @@
               </select>
             </label>
           </div>
-          <span class="free-badge">Marked as Free · Repeats weekly</span>
+          <span class="free-badge">Free · Repeats weekly</span>
         </div>
       </section>
 
       <div class="subscribe-buttons">
-        <a id="appleCalBtn" class="btn-apple" href="" aria-describedby="feedHint">Add to Apple Calendar</a>
-        <a id="googleCalBtn" class="btn-google" href="" target="_blank" rel="noopener" aria-describedby="feedHint">Add to Google Calendar</a>
+        <a id="appleCalBtn" class="btn-apple" href="" aria-describedby="feedHint">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="3" y="4" width="18" height="18" rx="2"/>
+            <path d="M16 2v4M8 2v4M3 10h18M9 16l2 2 4-4"/>
+          </svg>
+          <span>Add to Apple Calendar</span>
+        </a>
+        <a id="googleCalBtn" class="btn-google" href="" target="_blank" rel="noopener" aria-describedby="feedHint">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="3" y="4" width="18" height="18" rx="2"/>
+            <path d="M16 2v4M8 2v4M3 10h18M12 14v4M10 16h4"/>
+          </svg>
+          <span>Add to Google Calendar</span>
+        </a>
       </div>
 
       <div class="secondary-links">
+        <button type="button" id="shareLinkBtn" class="text-action">Share link</button>
+        <span aria-hidden="true">·</span>
         <button type="button" id="showUrlAction" class="text-action" hidden>Copy webcal URL</button>
         <span id="showUrlSep" aria-hidden="true" hidden>·</span>
         <a id="downloadIcsLink" href="" download="hours.ics">Download .ics</a>
@@ -131,7 +159,7 @@
         <a id="mapsLink" href="" target="_blank" rel="noopener">Open in Google Maps</a>
       </div>
       <p id="feedHint" class="feed-hint"></p>
-      <p id="actionNote" class="station-subline" role="status"></p>
+      <p id="actionNote" class="place-subline action-note" role="status"></p>
 
       <footer class="libleft">
         <div>👨‍💻 <a href="https://cwmoriarty.com">cwmoriarty.com</a></div>
@@ -146,7 +174,7 @@
             type="search"
             id="placeSearchInput"
             class="search-input"
-            placeholder="Search for a place…"
+            placeholder="Search a place…"
             autocomplete="off"
             spellcheck="false"
             role="combobox"
@@ -156,17 +184,17 @@
           >
           <ul id="placeSearchResults" class="search-results" role="listbox" aria-label="Matching places" hidden></ul>
         </search>
-        <button type="button" id="locateBtn" class="locate-btn" aria-label="Center map on my location">
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <button type="button" id="locateBtn" class="locate-btn" aria-label="Center map on my location" title="My location">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M20 10c0 4.993-5.539 10.193-7.399 11.799a1 1 0 0 1-1.202 0C9.539 20.193 4 14.993 4 10a8 8 0 0 1 16 0"/>
             <circle cx="12" cy="10" r="3"/>
           </svg>
         </button>
         <button type="button" id="mapSizeBtn" class="locate-btn map-size-btn" aria-pressed="false" aria-label="Shrink map to corner" title="Shrink map">
-          <svg class="icon-shrink" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <svg class="icon-shrink" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M4 14h6v6"/><path d="M20 10h-6V4"/><path d="m14 10 7-7"/><path d="m3 21 7-7"/>
           </svg>
-          <svg class="icon-grow" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <svg class="icon-grow" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M15 3h6v6"/><path d="M9 21H3v-6"/><path d="m21 3-7 7"/><path d="m3 21 7-7"/>
           </svg>
         </button>
@@ -189,7 +217,7 @@
     <p id="inspectorDesc" class="inspector-desc"></p>
     <div class="inspector-meta">
       <span id="inspectorHoliday"></span>
-      <span>Free (won't block schedule)</span>
+      <span>Free · Map card included</span>
     </div>
   </div>
 

@@ -130,6 +130,8 @@ export function layoutDay({ blocks, samples, win }) {
     return { open, personal };
 }
 
+const placeNowFmtCache = new Map();
+
 /**
  * Current date and time at the place. Prefers the place's IANA timeZone (DST-aware),
  * then its UTC offset when known, otherwise the browser's local time.
@@ -138,15 +140,21 @@ export function placeNow(utcOffsetMinutes, now = new Date(), timeZone = "") {
     let y; let m; let d; let minutes;
     if (timeZone && typeof timeZone === "string") {
         try {
-            const parts = Object.fromEntries(new Intl.DateTimeFormat("en-US", {
-                timeZone,
-                year: "numeric",
-                month: "numeric",
-                day: "numeric",
-                hour: "numeric",
-                minute: "numeric",
-                hourCycle: "h23",
-            }).formatToParts(now).map((p) => [p.type, p.value]));
+            let fmt = placeNowFmtCache.get(timeZone);
+            if (!fmt) {
+                if (placeNowFmtCache.size >= 64) placeNowFmtCache.delete(placeNowFmtCache.keys().next().value);
+                fmt = new Intl.DateTimeFormat("en-US", {
+                    timeZone,
+                    year: "numeric",
+                    month: "numeric",
+                    day: "numeric",
+                    hour: "numeric",
+                    minute: "numeric",
+                    hourCycle: "h23",
+                });
+                placeNowFmtCache.set(timeZone, fmt);
+            }
+            const parts = Object.fromEntries(fmt.formatToParts(now).map((p) => [p.type, p.value]));
             y = Number(parts.year);
             m = Number(parts.month) - 1;
             d = Number(parts.day);

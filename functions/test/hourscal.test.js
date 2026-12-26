@@ -46,12 +46,15 @@ test("groups identical ranges into one weekly event", () => {
     ]);
 });
 
-test("builds an .ics with weekly RRULEs, place name in SUMMARY, address in LOCATION", () => {
+test("builds an .ics with weekly RRULEs, VTIMEZONE, GEO/Apple Maps card, color, and place name", () => {
     const ics = HC.buildIcs({
         name: "Beverly Bootstraps Thrift Shop",
         address: "198 Rantoul St, Beverly, MA 01915",
         url: "https://www.google.com/maps/place/Beverly+Bootstraps",
         siteUrl: "https://9-5.app/?name=Beverly+Bootstraps&place=ChIJ123",
+        feedUrl: "https://9-5.app/hours/ChIJ123.ics",
+        lat: 42.5517,
+        lng: -70.8832,
         days: HC.parseWeek(BEVERLY).days,
         timeZone: "America/New_York",
         key: "0x89e3:0x1",
@@ -59,8 +62,18 @@ test("builds an .ics with weekly RRULEs, place name in SUMMARY, address in LOCAT
     });
     const unfolded = ics.replace(/\r\n /g, "");
     assert.match(ics, /^BEGIN:VCALENDAR\r\n/);
+    assert.match(unfolded, /NAME:Beverly Bootstraps Thrift Shop — Hours\r\n/);
     assert.match(unfolded, /X-WR-CALNAME:Beverly Bootstraps Thrift Shop — Hours\r\n/);
+    assert.match(unfolded, /COLOR:#2d6a4f\r\n/);
+    assert.match(unfolded, /X-APPLE-CALENDAR-COLOR:#2D6A4F\r\n/);
+    assert.match(unfolded, /SOURCE;VALUE=URI:https:\/\/9-5\.app\/hours\/ChIJ123\.ics\r\n/);
+    assert.match(unfolded, /BEGIN:VTIMEZONE\r\nTZID:America\/New_York\r\n/);
+    assert.match(unfolded, /BEGIN:DAYLIGHT\r\nDTSTART:20260308T020000\r\nTZOFFSETFROM:-0500\r\nTZOFFSETTO:-0400\r\n/);
+    assert.match(unfolded, /BEGIN:STANDARD\r\nDTSTART:20261101T020000\r\nTZOFFSETFROM:-0400\r\nTZOFFSETTO:-0500\r\n/);
     assert.match(unfolded, /SUMMARY:Beverly Bootstraps Thrift Shop \(Open\)\r\n/);
+    assert.match(unfolded, /GEO:42\.551700;-70\.883200\r\n/);
+    assert.match(unfolded, /X-APPLE-STRUCTURED-LOCATION;VALUE=URI;X-ADDRESS="198 Rantoul St, Beverly, MA 01915";X-APPLE-RADIUS=72;X-TITLE="Beverly Bootstraps Thrift Shop":geo:42\.551700,-70\.883200\r\n/);
+    assert.match(unfolded, /https:\/\/maps\.apple\.com\/\?ll=42\.551700\\,-70\.883200/);
     assert.match(ics, /DTSTART;TZID=America\/New_York:20261130T093000\r\n/);
     assert.match(ics, /DTEND;TZID=America\/New_York:20261130T180000\r\n/);
     assert.match(ics, /RRULE:FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR\r\n/);
@@ -74,6 +87,16 @@ test("builds an .ics with weekly RRULEs, place name in SUMMARY, address in LOCAT
     for (const line of ics.split("\r\n")) {
         assert.ok(Buffer.byteLength(line) <= 75, `line too long: ${line}`);
     }
+});
+
+test("buildVtimezone handles DST, non-DST, half-hour, and UTC zones and formatCompactWeek summarizes hours", () => {
+    assert.deepEqual(HC.buildVtimezone("UTC", 2026), []);
+    const kolkata = HC.buildVtimezone("Asia/Kolkata", 2026).join("\n");
+    assert.match(kolkata, /TZOFFSETFROM:\+0530\nTZOFFSETTO:\+0530/);
+    const london = HC.buildVtimezone("Europe/London", 2026).join("\n");
+    assert.match(london, /BYMONTH=3;BYDAY=-1SU/);
+    assert.match(london, /BYMONTH=10;BYDAY=-1SU/);
+    assert.equal(HC.formatCompactWeek(HC.parseWeek(BEVERLY).days), "Mon–Fri 9:30 AM–6 PM · Sat 10 AM–5 PM · Sun Closed");
 });
 
 test("US holiday calculator and ICS holiday EXDATE + Closed/Modified events", () => {
@@ -190,8 +213,10 @@ test("time zone helpers, NFC clean, hasOpenHours, and RFC 5545 non-empty fallbac
     assert.match(closedIcs, /TRANSP:TRANSPARENT/);
 });
 
-test("extension copy of hourscal.js matches functions copy", () => {
+test("extension and cloudflare copies of hourscal.js match functions copy", () => {
     const a = fs.readFileSync(path.join(__dirname, "../hourscal.js"), "utf8");
     const b = fs.readFileSync(path.join(__dirname, "../../extension/src/hourscal.js"), "utf8");
+    const c = fs.readFileSync(path.join(__dirname, "../../cloudflare/hourscal.js"), "utf8");
     assert.equal(b, a, "run `npm run sync` from the repo root");
+    assert.equal(c, a, "run `npm run sync` from the repo root");
 });

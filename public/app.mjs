@@ -15,6 +15,7 @@ const CONFIG = {
 const GOOGLE_IMPORT_URL = "https://calendar.google.com/calendar/r/settings/export";
 const STORAGE_KEY = "hours_prefs_v1";
 const GOOGLE_CACHE_KEY = "hours_google_cache_v1";
+const PLACE_CACHE_KEY = "hours_place_cache_v2";
 const VISIBLE_DAYS = 7;
 const MAX_OFFSET = 21; // 4 weeks total (current + 3 ahead)
 const PLACE_ID_RE = /^[A-Za-z0-9:_-]{8,300}$/;
@@ -36,6 +37,9 @@ const SAMPLE_PLACE = {
     name: "Beverly Bootstraps Thrift Shop",
     address: "198 Rantoul St, Beverly, MA 01915",
     url: googleSearchUrl("Beverly Bootstraps Thrift Shop", "198 Rantoul St, Beverly, MA 01915"),
+    lat: 42.5517,
+    lng: -70.8832,
+    timeZone: "America/New_York",
     utcOffsetMinutes: null,
     days: HC.parseWeek("Sunday, Closed; Monday, 9:30 AM to 6 PM; Tuesday, 9:30 AM to 6 PM; " +
         "Wednesday, 9:30 AM to 6 PM; Thursday, 9:30 AM to 6 PM; Friday, 9:30 AM to 6 PM; Saturday, 10 AM to 5 PM").days,
@@ -81,6 +85,47 @@ function saveGoogleCache(key, value) {
         sessionStorage.setItem(GOOGLE_CACHE_KEY, JSON.stringify(cache));
     } catch { /* quota/private mode */ }
 }
+
+const placeMemCache = new Map();
+
+function hydratePlaceCache(raw) {
+    if (!raw || !Array.isArray(raw.days)) return null;
+    return { ...raw, days: raw.days.map((r) => (r == null ? undefined : r)) };
+}
+
+function getCachedPlace(key) {
+    if (!key) return null;
+    const mem = placeMemCache.get(key);
+    if (mem) return mem;
+    try {
+        const store = JSON.parse(sessionStorage.getItem(PLACE_CACHE_KEY) || "{}");
+        const hit = hydratePlaceCache(store[key]);
+        if (hit) placeMemCache.set(key, hit);
+        return hit;
+    } catch {
+        return null;
+    }
+}
+
+function putCachedPlace(keys, model) {
+    if (!model) return;
+    const validKeys = keys.filter(Boolean);
+    for (const k of validKeys) {
+        if (placeMemCache.size >= 120) placeMemCache.delete(placeMemCache.keys().next().value);
+        placeMemCache.set(k, model);
+    }
+    try {
+        const store = JSON.parse(sessionStorage.getItem(PLACE_CACHE_KEY) || "{}");
+        for (const k of validKeys) store[k] = model;
+        const allKeys = Object.keys(store);
+        while (allKeys.length > 80) delete store[allKeys.shift()];
+        sessionStorage.setItem(PLACE_CACHE_KEY, JSON.stringify(store));
+    } catch { /* quota/private mode */ }
+}
+
+const monthLongFmt = new Intl.DateTimeFormat(undefined, { month: "long", timeZone: "UTC" });
+const monthShortFmt = new Intl.DateTimeFormat(undefined, { month: "short", timeZone: "UTC" });
+const inspectorDateFmt = new Intl.DateTimeFormat(undefined, { weekday: "long", month: "short", day: "numeric", timeZone: "UTC" });
 
 function distanceMeters(lat1, lng1, lat2, lng2) {
     const R = 6371000;
@@ -161,7 +206,7 @@ function renderCalendar() {
     $("nextDaysBtn").disabled = state.dayOffset >= MAX_OFFSET;
 
     const last = dates[dates.length - 1];
-    const monthName = (d, style) => new Date(Date.UTC(d.y, d.m, d.d)).toLocaleDateString(undefined, { month: style, timeZone: "UTC" });
+    const monthName = (d, style) => (style === "long" ? monthLongFmt : monthShortFmt).format(new Date(Date.UTC(d.y, d.m, d.d)));
     $("calMonthTitle").textContent = dates[0].m === last.m
         ? `${monthName(dates[0], "long")} ${last.y}`
         : `${monthName(dates[0], "short")} – ${monthName(last, "short")} ${last.y}`;
@@ -431,8 +476,7 @@ function renderStatus(now) {
 function openInspector(date, block) {
     const { place } = state;
     const displayDate = block.carry ? addDays(date, -1) : date;
-    const dateText = new Date(Date.UTC(displayDate.y, displayDate.m, displayDate.d))
-        .toLocaleDateString(undefined, { weekday: "long", month: "short", day: "numeric", timeZone: "UTC" });
+    const dateText = inspectorDateFmt.format(new Date(Date.UTC(displayDate.y, displayDate.m, displayDate.d)));
 
     if (block.holidayClosed) {
         $("inspectorTitle").textContent = `${place.name} — Closed (${block.holidayClosed.name})`;
@@ -491,11 +535,15 @@ function buildIcsText() {
     const timeZone = HC.isValidTimeZone(place.timeZone)
         ? place.timeZone
         : guessTimeZone(place.utcOffsetMinutes, browserZone, -new Date().getTimezoneOffset());
+    const feed = feedUrls();
     return HC.buildIcs({
         name: place.name,
         address: place.address,
         url: place.url,
         siteUrl: location.href,
+        feedUrl: feed?.https || "",
+        lat: place.lat,
+        lng: place.lng,
         days: place.days,
         timeZone,
         key: place.placeId || place.osmKey || `${place.name}|${place.address}`,
@@ -618,6 +666,21 @@ function toggleUrlBox(force) {
 }
 $("clockToggle").addEventListener("click", () => toggleUrlBox());
 $("showUrlAction").addEventListener("click", () => toggleUrlBox(true));
+$("shareLinkBtn").addEventListener("click", async () => {
+    const shareUrl = location.href;
+    const title = `${state.place.name} — Opening Hours (9–5)`;
+    try {
+        if (navigator.share && matchMedia("(pointer: coarse)").matches) {
+            await navigator.share({ title, url: shareUrl });
+            $("actionNote").textContent = "Shared link.";
+            return;
+        }
+        await navigator.clipboard.writeText(shareUrl);
+        $("actionNote").textContent = "Share link copied.";
+    } catch {
+        $("actionNote").textContent = shareUrl;
+    }
+});
 $("copyBtn").addEventListener("click", async () => {
     const btn = $("copyBtn");
     try {
@@ -981,9 +1044,22 @@ function focusPin(lat, lng, pan = true) {
     }
 }
 
+function placeQueryCacheKey({ name = "", address = "", lat, lng, nearLat, nearLng, placeId = "" }) {
+    if (placeId) return `pid:${placeId}`;
+    const n = String(name || "").normalize("NFC").trim().toLowerCase();
+    const a = String(address || "").normalize("NFC").trim().toLowerCase();
+    if (Number.isFinite(lat) && Number.isFinite(lng)) return `q:${n}|${lat.toFixed(4)}|${lng.toFixed(4)}`;
+    if (Number.isFinite(nearLat) && Number.isFinite(nearLng)) return `qn:${n}|${a}|${nearLat.toFixed(2)}|${nearLng.toFixed(2)}`;
+    return n ? `q:${n}|${a}` : "";
+}
+
 async function fetchBackendPlace({ name = "", address = "", lat, lng, nearLat, nearLng, placeId = "" }) {
     const base = HC.sanitizeHttpsUrl(CONFIG.backendUrl).replace(/\/+$/, "");
     if (!base) return null;
+    const qKey = placeQueryCacheKey({ name, address, lat, lng, nearLat, nearLng, placeId });
+    const cached = getCachedPlace(qKey);
+    if (cached) return cached;
+
     const qs = new URLSearchParams();
     if (placeId) qs.set("placeId", placeId);
     if (name) qs.set("name", name.slice(0, 140));
@@ -998,7 +1074,7 @@ async function fetchBackendPlace({ name = "", address = "", lat, lng, nearLat, n
     if (!res.ok) return null;
     const d = await res.json();
     if (!d || !Array.isArray(d.days)) return null;
-    return {
+    const model = {
         placeId: d.placeId || "",
         name: d.name || name || "Place",
         address: d.address || address || "",
@@ -1011,6 +1087,14 @@ async function fetchBackendPlace({ name = "", address = "", lat, lng, nearLat, n
         days: d.days.map((r) => (r == null ? undefined : r)),
         ...(Array.isArray(d.publicHoliday) ? { publicHoliday: d.publicHoliday } : {}),
     };
+    putCachedPlace([
+        qKey,
+        model.placeId ? `pid:${model.placeId}` : "",
+        Number.isFinite(model.lat) && Number.isFinite(model.lng)
+            ? placeQueryCacheKey({ name: model.name, lat: model.lat, lng: model.lng })
+            : "",
+    ], model);
+    return model;
 }
 
 function showNearbyChooser(choices) {
@@ -1210,6 +1294,9 @@ async function fetchOverpass(query, outerSignal, timeoutMs = 4500) {
         throw err;
     } finally {
         outerSignal?.removeEventListener("abort", onOuterAbort);
+        for (const c of controllers) {
+            try { c.abort(); } catch { /* ignore */ }
+        }
     }
 }
 
