@@ -23,7 +23,7 @@ const HERE_ID_RE = /^here:[A-Za-z0-9:_-]{8,240}$/;
 const OSM_ID_RE = /^osm-(?:node|way|relation)-\d{1,18}$/;
 const SAFE_TZ_RE = /^[A-Za-z0-9_+-]+(?:\/[A-Za-z0-9_+-]+)*$/;
 const STATIC_ASSET_RE = /^\/(?:(?:app|sunblock)\.css|(?:app|preview|osm-hours)\.mjs|(?:hourscal|config)\.js|favicon\.(?:svg|ico)|apple-touch-icon\.png|og-card\.png)$/;
-const STATIC_CACHE_VER = "s2";
+const STATIC_CACHE_VER = "s3";
 
 function baseHeaders(contentType, cacheControl) {
     return new Headers({
@@ -336,6 +336,17 @@ export default {
                     headers: { "Content-Type": checkHeaders.get("Content-Type"), "Cache-Control": "public, max-age=86400" },
                 });
                 ctx.waitUntil(edgeCache.put(cacheKey, storeRes));
+                // Backfill `p8:<placeId>` on KV hits from earlier deploys so edge .ics synthesis & rich OG tags work immediately.
+                if (path === "/hours/place") {
+                    try {
+                        const parsed = JSON.parse(kvVal);
+                        const pid = parsed?.placeId;
+                        if (pid && isValidFeedId(pid)) {
+                            const ttl = kvTtlForResponse(false, path, kvVal);
+                            ctx.waitUntil(env.HOURS_KV.put("p8:" + pid, kvVal, { expirationTtl: ttl }));
+                        }
+                    } catch { /* ignore */ }
+                }
                 const h = new Headers(checkHeaders);
                 h.set("X-Hours-Cache", "KV");
                 return new Response(isHead ? null : kvVal, { status: 200, headers: h });
@@ -412,10 +423,12 @@ export default {
             return new Response(isHead ? null : upstreamRes.body, { status: upstreamRes.status, headers: errHeaders });
         }
 
-        // Edge-cache static assets (CSS, JS, MJS, icons) so browser loads run at <10ms edge latency.
+        // Edge-cache static assets (CSS, JS, MJS, icons). Versioned `?v=...` URLs cache immutably for 1 year.
         if ((request.method === "GET" || request.method === "HEAD") && STATIC_ASSET_RE.test(path)) {
-            const edgeTtl = /\.(?:svg|png|ico)$/.test(path) ? 604800 : 300;
-            const staticCacheKey = new Request(`https://cache.9-5.internal/${STATIC_CACHE_VER}${path}`, { method: "GET" });
+            const ver = (url.searchParams.get("v") || "").replace(/[^A-Za-z0-9._-]/g, "").slice(0, 16);
+            const hasVer = Boolean(ver) && path !== "/config.js";
+            const edgeTtl = hasVer ? 31536000 : (/\.(?:svg|png|ico)$/.test(path) ? 604800 : 300);
+            const staticCacheKey = new Request(`https://cache.9-5.internal/${STATIC_CACHE_VER}${path}${hasVer ? `?v=${ver}` : ""}`, { method: "GET" });
             const hit = await edgeCache.match(staticCacheKey);
             if (hit) {
                 const outH = new Headers(hit.headers);
@@ -427,10 +440,11 @@ export default {
             if (res.status === 200) {
                 const body = await res.arrayBuffer();
                 const outH = new Headers(res.headers);
+                if (hasVer) outH.set("Cache-Control", "public, max-age=31536000, immutable");
                 outH.set("Strict-Transport-Security", "max-age=31536000; includeSubDomains; preload");
                 outH.set("X-Hours-Cache", "MISS");
-                const storeH = new Headers(res.headers);
-                storeH.set("Cache-Control", `public, max-age=${edgeTtl}`);
+                const storeH = new Headers(outH);
+                storeH.set("Cache-Control", hasVer ? "public, max-age=31536000, immutable" : `public, max-age=${edgeTtl}`);
                 ctx.waitUntil(edgeCache.put(staticCacheKey, new Response(body, { status: 200, headers: storeH })));
                 return new Response(isHead ? null : body, { status: 200, headers: outH });
             }
