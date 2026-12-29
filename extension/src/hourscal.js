@@ -1,0 +1,1245 @@
+/*
+ * hourscal.js — parse opening hours and build an iCalendar (.ics) feed.
+ *
+ * Shared by the browser extension (extension/src/hourscal.js) and the Firebase
+ * functions (functions/hourscal.js). The copy in functions/ is canonical; run
+ * `npm run sync` after editing it. A test fails if the two copies differ.
+ *
+ * Data model:
+ *   days: Array(7), index 0 = Sunday. Each entry is
+ *     undefined/null -> hours unknown for that day (no events emitted)
+ *     []             -> closed
+ *     [{start, end}] -> minutes from local midnight; end may exceed 1440
+ *                       for ranges that run past midnight.
+ */
+(function (root, factory) {
+    const api = factory();
+    if (typeof module === "object" && module.exports) module.exports = api;
+    else root.HoursCal = api;
+})(typeof globalThis !== "undefined" ? globalThis : this, function () {
+    "use strict";
+
+    const DAY_NAMES = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+    const BYDAY = ["SU", "MO", "TU", "WE", "TH", "FR", "SA"];
+    const DAY_LOOKUP = Object.fromEntries(DAY_NAMES.map((d, i) => [d.toLowerCase(), i]));
+    const DAY_PREFIX_RE = /^\s*(sunday|monday|tuesday|wednesday|thursday|friday|saturday)\b\s*(?:\([^)]*\))?\s*[,:]?\s*([\s\S]*)$/i;
+    const TIME = String.raw`(?:noon|midnight|\d{1,2}(?:[:.]\d{2})?(?:\s*[ap]\.?\s*m\.?)?)`;
+    const RANGE_RE = new RegExp(`(${TIME})\\s*(?:–|-|to|until)\\s*(${TIME})`, "gi");
+
+    /** Normalize Unicode (NFC) and the odd whitespace/dash characters Google Maps uses, stripping control chars. */
+    function clean(s) {
+        return String(s == null ? "" : s)
+            .normalize("NFC")
+            .replace(/[\x00-\x1f\x7f]/g, " ")
+            .replace(/[\u00a0\u2007\u2009\u202f]/g, " ")
+            .replace(/[\u2010-\u2015\u2212]/g, "–")
+            .replace(/\s+/g, " ")
+            .trim();
+    }
+
+    const OSM_ID_RE = /^osm-(?:node|way|relation)-\d{1,18}$/;
+    const HERE_ID_RE = /^here:[A-Za-z0-9:_-]{8,240}$/;
+    const GOOGLE_ID_RE = /^[A-Za-z0-9_-]{10,300}$/;
+
+    function isValidFeedId(id) {
+        return Boolean(id) && (OSM_ID_RE.test(id) || HERE_ID_RE.test(id) || GOOGLE_ID_RE.test(id));
+    }
+
+    function sourceForPlaceId(id) {
+        if (!id) return "";
+        if (OSM_ID_RE.test(id)) return "osm";
+        if (HERE_ID_RE.test(id)) return "here";
+        if (GOOGLE_ID_RE.test(id)) return "google";
+        return "";
+    }
+
+    function parseBundleIds(raw, max = 8) {
+        const parts = String(raw || "").split(",").map((s) => s.trim()).filter(Boolean);
+        const seen = new Set();
+        const out = [];
+        for (const id of parts) {
+            if (!isValidFeedId(id) || seen.has(id)) continue;
+            seen.add(id);
+            out.push(id);
+            if (out.length >= max) break;
+        }
+        return out;
+    }
+
+    function googleSearchUrl(name, address) {
+        const q = [name, address].filter(Boolean).join(", ");
+        return `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(q || "place")}`;
+    }
+
+    function sitePlaceUrl(name, placeId) {
+        const qs = new URLSearchParams();
+        if (name) qs.set("name", name);
+        if (placeId) qs.set("place", placeId);
+        const q = qs.toString();
+        return q ? `https://9-5.app/?${q}` : "https://9-5.app/";
+    }
+
+    /** True when at least one weekday or public-holiday range has open hours. */
+    function hasOpenHours(days, publicHoliday) {
+        if (Array.isArray(days) && days.some((r) => Array.isArray(r) && r.length > 0)) return true;
+        return Array.isArray(publicHoliday) && publicHoliday.length > 0;
+    }
+
+    const OSM_DAY_MAP = { su: 0, mo: 1, tu: 2, we: 3, th: 4, fr: 5, sa: 6 };
+    const OSM_DAY_TOKEN = "(?:mo|tu|we|th|fr|sa|su)";
+    const OSM_DAY_SPEC_RE = new RegExp(
+        `^(${OSM_DAY_TOKEN}(?:\\s*-\\s*${OSM_DAY_TOKEN})?(?:\\s*,\\s*${OSM_DAY_TOKEN}(?:\\s*-\\s*${OSM_DAY_TOKEN})?)*)\\s+(.+)$`,
+        "i",
+    );
+    const OSM_RANGE_RE = /^(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})$/;
+    const OSM_COMPLEX_RE = /\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec|sunrise|sunset|dawn|dusk|week|easter|sh)\b/i;
+    const OSM_COMMA_CLAUSE_RE = /(?<=(?:\d{1,2}:\d{2}|off|closed|open|24\/7))\s*,\s*(?=(?:(?:mo|tu|we|th|fr|sa|su|ph)\b[\s,-]*)+(?:off\b|closed\b|open\b|24\/7\b|\d{1,2}:\d{2}))/i;
+
+    function expandOsmDaySpec(spec) {
+        const out = new Set();
+        for (const part of spec.toLowerCase().split(",")) {
+            const trimmed = part.trim();
+            if (trimmed.includes("-")) {
+                const [a, b] = trimmed.split("-").map((s) => OSM_DAY_MAP[s.trim()]);
+                if (a === undefined || b === undefined) return null;
+                let d = a;
+                for (let i = 0; i < 7; i++) {
+                    out.add(d);
+                    if (d === b) break;
+                    d = (d + 1) % 7;
+                }
+            } else {
+                const d = OSM_DAY_MAP[trimmed];
+                if (d === undefined) return null;
+                out.add(d);
+            }
+        }
+        return [...out];
+    }
+
+    function parseOsmTimeRanges(str) {
+        const t = str.trim().toLowerCase();
+        if (t === "off" || t === "closed") return [];
+        if (t === "open" || t === "24/7" || t === "00:00-24:00") return [{ start: 0, end: 1440 }];
+        const ranges = [];
+        for (const seg of t.split(",")) {
+            const m = OSM_RANGE_RE.exec(seg.trim());
+            if (!m) return null;
+            const sh = Number(m[1]);
+            const sm = Number(m[2]);
+            const eh = Number(m[3]);
+            const em = Number(m[4]);
+            if (sh > 24 || sm > 59 || eh > 29 || em > 59) return null;
+            const start = sh * 60 + sm;
+            let end = eh * 60 + em;
+            if (end <= start) end += 1440;
+            ranges.push({ start, end });
+        }
+        return ranges.length ? ranges : null;
+    }
+
+    /**
+     * Parse an OpenStreetMap `opening_hours` string into { days, found, publicHoliday } or null if complex/unparseable.
+     * Supports semicolon and comma-separated day rules (e.g. "Mo-Th 08:00-14:00, Fr-Su 08:00-15:00") and PH clauses.
+     */
+    function parseOsmOpeningHoursFull(raw) {
+        if (!raw || typeof raw !== "string" || /"/.test(raw)) return null;
+        const cleaned = raw.normalize("NFC").replace(/[\u2010-\u2015\u2212]/g, "-").replace(/\s+/g, " ").trim();
+        if (!cleaned || OSM_COMPLEX_RE.test(cleaned)) return null;
+        if (/^24\/7$/i.test(cleaned)) {
+            return { days: Array.from({ length: 7 }, () => [{ start: 0, end: 1440 }]), found: 7, publicHoliday: undefined };
+        }
+
+        const days = Array.from({ length: 7 }, () => undefined);
+        let publicHoliday = undefined;
+        let parsedAny = false;
+        const clauses = cleaned.split(";").flatMap((c) => c.trim().split(OSM_COMMA_CLAUSE_RE));
+
+        for (const rawClause of clauses) {
+            const clause = rawClause.trim();
+            if (!clause) continue;
+            const phOnly = /^ph\s+(.+)$/i.exec(clause);
+            if (phOnly) {
+                const phRanges = parseOsmTimeRanges(phOnly[1]);
+                if (phRanges !== null) publicHoliday = phRanges.map((r) => ({ ...r }));
+                continue;
+            }
+            if (/^ph$/i.test(clause)) continue;
+
+            const hasPh = /\bph\b/i.test(clause);
+            const withoutPh = clause.replace(/\bph\s*,\s*/gi, "").replace(/\s*,\s*ph\b/gi, "").trim();
+            const dayMatch = OSM_DAY_SPEC_RE.exec(withoutPh);
+            if (dayMatch) {
+                const targetDays = expandOsmDaySpec(dayMatch[1]);
+                const ranges = parseOsmTimeRanges(dayMatch[2]);
+                if (!targetDays || ranges === null) return null;
+                for (const d of targetDays) days[d] = ranges.map((r) => ({ ...r }));
+                if (hasPh) publicHoliday = ranges.map((r) => ({ ...r }));
+                parsedAny = true;
+                continue;
+            }
+            const bare = parseOsmTimeRanges(withoutPh);
+            if (bare !== null) {
+                for (let d = 0; d < 7; d++) days[d] = bare.map((r) => ({ ...r }));
+                parsedAny = true;
+                continue;
+            }
+            return null;
+        }
+        if (!parsedAny) return null;
+        let found = 0;
+        for (let d = 0; d < 7; d++) {
+            if (days[d] === undefined) days[d] = [];
+            else found += 1;
+        }
+        return { days, found, publicHoliday };
+    }
+
+    function parseOsmOpeningHours(raw) {
+        return parseOsmOpeningHoursFull(raw)?.days || null;
+    }
+
+    function formatOsmAddress(tags = {}) {
+        const street = [tags["addr:housenumber"], tags["addr:street"]].filter(Boolean).join(" ");
+        const cityState = [tags["addr:city"], tags["addr:state"]].filter(Boolean).join(", ");
+        const tail = [cityState, tags["addr:postcode"]].filter(Boolean).join(" ");
+        return [street, tail].filter(Boolean).join(", ");
+    }
+
+    function parseTime(token) {
+        const t = token.toLowerCase().replace(/\s+/g, "");
+        if (t === "noon") return { h: 12, mi: 0, mer: "pm" };
+        if (t === "midnight") return { h: 12, mi: 0, mer: "am" };
+        const m = /^(\d{1,2})(?:[:.](\d{2}))?(?:([ap])\.?m\.?)?$/.exec(t);
+        if (!m) return null;
+        const h = Number(m[1]);
+        const mi = Number(m[2] || 0);
+        if (h > 24 || mi > 59) return null;
+        return { h, mi, mer: m[3] ? (m[3] === "a" ? "am" : "pm") : null };
+    }
+
+    function toMinutes(t, mer) {
+        let h = t.h;
+        if (mer) h = (h % 12) + (mer === "pm" ? 12 : 0);
+        return h * 60 + t.mi;
+    }
+
+    /** Resolve "5–9 PM", "11–2 PM", "9:30 AM–6 PM", "18:00–02:00" into minutes. */
+    function resolveRange(a, b) {
+        let start;
+        let end;
+        if (!a.mer && !b.mer) {
+            start = toMinutes(a, null); // 24-hour clock
+            end = toMinutes(b, null);
+        } else {
+            let startMer = a.mer;
+            let endMer = b.mer;
+            if (!startMer) {
+                startMer = endMer;
+                if (endMer === "pm" && toMinutes(a, "pm") > toMinutes(b, "pm")) startMer = "am";
+            }
+            if (!endMer) {
+                endMer = startMer;
+                if (startMer === "am" && toMinutes(b, "am") <= toMinutes(a, "am")) endMer = "pm";
+            }
+            start = toMinutes(a, startMer);
+            end = toMinutes(b, endMer);
+        }
+        if (end <= start) end += 1440;
+        return { start, end };
+    }
+
+    /**
+     * Parse one day's hours text. Returns [] for closed, an array of ranges,
+     * or null when the text cannot be understood.
+     */
+    function parseDayHours(text) {
+        const t = clean(text);
+        if (/open 24 hours|\b24 hours\b|24\/7/i.test(t)) return [{ start: 0, end: 1440 }];
+        const ranges = [];
+        for (const m of t.matchAll(RANGE_RE)) {
+            const a = parseTime(m[1]);
+            const b = parseTime(m[2]);
+            if (a && b) ranges.push(resolveRange(a, b));
+        }
+        if (ranges.length) return ranges;
+        if (/\bclosed\b/i.test(t)) return [];
+        return null;
+    }
+
+    /**
+     * Parse a week of hours. Accepts either
+     *  - a Google Maps aria-label: "Sunday, Closed; Monday, 9:30 AM to 6 PM; ..."
+     *  - rows: [["Monday", "9:30 AM–6 PM"], ...]
+     * Returns { days: Array(7), found: number of days recognized }.
+     */
+    function parseWeek(input) {
+        const rows = typeof input === "string"
+            ? clean(input).split(/[;\n]/).map((seg) => {
+                const m = DAY_PREFIX_RE.exec(seg);
+                return m ? [m[1], m[2]] : null;
+            }).filter(Boolean)
+            : (input || []).map(([d, h]) => {
+                const m = DAY_PREFIX_RE.exec(clean(d));
+                return m ? [m[1], h] : null;
+            }).filter(Boolean);
+        const days = new Array(7).fill(undefined);
+        let found = 0;
+        for (const [dayName, hoursText] of rows) {
+            const idx = DAY_LOOKUP[dayName.toLowerCase()];
+            if (days[idx] !== undefined) continue;
+            const ranges = parseDayHours(hoursText);
+            if (ranges === null) continue;
+            days[idx] = ranges;
+            found += 1;
+        }
+        return { days, found };
+    }
+
+    /**
+     * Convert Places API (New) regularOpeningHours.periods into days.
+     * Periods: [{ open: {day, hour, minute}, close?: {day, hour, minute} }].
+     * A single period with no close means open 24/7.
+     */
+    function periodsToDays(periods) {
+        if (!Array.isArray(periods) || periods.length === 0) return new Array(7).fill(undefined);
+        const days = Array.from({ length: 7 }, () => []);
+        if (periods.length === 1 && !periods[0].close) {
+            return days.map(() => [{ start: 0, end: 1440 }]);
+        }
+        for (const p of periods) {
+            if (!p || !p.open) continue;
+            const day = Number(p.open.day);
+            const start = Number(p.open.hour || 0) * 60 + Number(p.open.minute || 0);
+            let end;
+            if (p.close) {
+                const delta = (Number(p.close.day) - day + 7) % 7;
+                end = delta * 1440 + Number(p.close.hour || 0) * 60 + Number(p.close.minute || 0);
+                if (end <= start) end += 7 * 1440;
+            } else {
+                end = start + 1440;
+            }
+            if (day >= 0 && day < 7) days[day].push({ start, end });
+        }
+        days.forEach((r) => r.sort((x, y) => x.start - y.start));
+        return days;
+    }
+
+    /** Group identical ranges across days so each becomes one weekly event. */
+    function groupWeek(days) {
+        const map = new Map();
+        days.forEach((ranges, d) => {
+            if (!ranges) return;
+            for (const r of ranges) {
+                const key = `${r.start}-${r.end}`;
+                if (!map.has(key)) map.set(key, { start: r.start, end: r.end, days: [] });
+                map.get(key).days.push(d);
+            }
+        });
+        const mondayFirst = (d) => (d + 6) % 7;
+        return [...map.values()].sort((x, y) =>
+            mondayFirst(x.days[0]) - mondayFirst(y.days[0]) || x.start - y.start);
+    }
+
+    function formatMinutes(min) {
+        const m = ((min % 1440) + 1440) % 1440;
+        const h24 = Math.floor(m / 60);
+        const mi = m % 60;
+        const h12 = h24 % 12 === 0 ? 12 : h24 % 12;
+        return `${h12}${mi ? `:${String(mi).padStart(2, "0")}` : ""} ${h24 < 12 ? "AM" : "PM"}`;
+    }
+
+    function formatDay(ranges) {
+        if (!ranges) return "Unknown";
+        if (ranges.length === 0) return "Closed";
+        if (ranges.length === 1 && ranges[0].start === 0 && ranges[0].end >= 1440) return "Open 24 hours";
+        return ranges.map((r) => `${formatMinutes(r.start)}–${formatMinutes(r.end)}`).join(", ");
+    }
+
+    /** Monday-first lines like "Monday: 9:30 AM–6 PM". */
+    function formatWeek(days) {
+        return [1, 2, 3, 4, 5, 6, 0].map((d) => `${DAY_NAMES[d]}: ${formatDay(days[d])}`);
+    }
+
+    const TZ_CHARS_RE = /^[A-Za-z0-9_+-]+(?:\/[A-Za-z0-9_+-]+)*$/;
+    const REFRESH_RE = /^PT\d{1,4}[HMS]$/;
+    const MAX_FMT_CACHE = 128;
+    const tzValidCache = new Map();
+    const ymdFmtCache = new Map();
+    const tzOffsetFmtCache = new Map();
+    const tzShortFmtCache = new Map();
+    const holidayYearCache = new Map();
+    const vtimezoneCache = new Map();
+
+    function cachePut(map, key, val) {
+        if (map.size >= MAX_FMT_CACHE) map.delete(map.keys().next().value);
+        map.set(key, val);
+        return val;
+    }
+
+    function isValidTimeZone(tz) {
+        if (!tz || typeof tz !== "string" || tz.length > 64 || !TZ_CHARS_RE.test(tz)) return false;
+        const hit = tzValidCache.get(tz);
+        if (hit !== undefined) return hit;
+        try {
+            new Intl.DateTimeFormat("en-US", { timeZone: tz });
+            return cachePut(tzValidCache, tz, true);
+        } catch {
+            return cachePut(tzValidCache, tz, false);
+        }
+    }
+
+    /** Return a clean https:// URL with no whitespace or control chars, or "". */
+    function sanitizeHttpsUrl(value) {
+        if (!value || typeof value !== "string") return "";
+        const trimmed = value.trim();
+        if (!trimmed || trimmed.length > 500 || /[\x00-\x20\x7f]/.test(trimmed)) return "";
+        try {
+            const u = new URL(trimmed);
+            return u.protocol === "https:" ? u.toString() : "";
+        } catch {
+            return "";
+        }
+    }
+
+    /** Fixed-offset fallback when only utcOffsetMinutes is known. */
+    function offsetToTimeZone(offsetMinutes) {
+        const n = Number(offsetMinutes);
+        if (!Number.isFinite(n) || n % 60 !== 0) return "UTC";
+        const h = n / 60;
+        if (h === 0) return "UTC";
+        return `Etc/GMT${h > 0 ? "-" : "+"}${Math.abs(h)}`; // Etc/GMT signs are inverted
+    }
+
+    function localToday(now, timeZone) {
+        let fmt = ymdFmtCache.get(timeZone);
+        if (!fmt) {
+            fmt = cachePut(ymdFmtCache, timeZone, new Intl.DateTimeFormat("en-US", {
+                timeZone, year: "numeric", month: "2-digit", day: "2-digit",
+            }));
+        }
+        const parts = Object.fromEntries(fmt.formatToParts(now).map((p) => [p.type, p.value]));
+        return { y: Number(parts.year), m: Number(parts.month), d: Number(parts.day) };
+    }
+
+    function parseGmtOffsetMinutes(label) {
+        const s = String(label || "").trim();
+        if (s === "GMT" || s === "UTC") return 0;
+        const m = /^(?:GMT|UTC)([+-])(\d{1,2})(?::(\d{2}))?$/.exec(s);
+        if (!m) return 0;
+        const sign = m[1] === "-" ? -1 : 1;
+        return sign * (Number(m[2]) * 60 + Number(m[3] || 0));
+    }
+
+    function formatIcsOffset(offsetMin) {
+        const sign = offsetMin < 0 ? "-" : "+";
+        const abs = Math.abs(offsetMin);
+        return `${sign}${pad2(Math.floor(abs / 60))}${pad2(abs % 60)}`;
+    }
+
+    function zoneOffsetAt(timeZone, utcMs) {
+        let fmt = tzOffsetFmtCache.get(timeZone);
+        if (!fmt) {
+            fmt = cachePut(tzOffsetFmtCache, timeZone, new Intl.DateTimeFormat("en-US", {
+                timeZone, timeZoneName: "shortOffset", year: "numeric", month: "2-digit", day: "2-digit",
+                hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+            }));
+        }
+        const parts = fmt.formatToParts(new Date(utcMs));
+        const tzPart = parts.find((p) => p.type === "timeZoneName")?.value || "GMT";
+        return parseGmtOffsetMinutes(tzPart);
+    }
+
+    function zoneShortNameAt(timeZone, utcMs) {
+        let fmt = tzShortFmtCache.get(timeZone);
+        if (!fmt) {
+            fmt = cachePut(tzShortFmtCache, timeZone, new Intl.DateTimeFormat("en-US", {
+                timeZone, timeZoneName: "short",
+            }));
+        }
+        const raw = fmt.formatToParts(new Date(utcMs)).find((p) => p.type === "timeZoneName")?.value || "";
+        return raw.replace(/[^A-Za-z0-9+-]/g, "").slice(0, 12) || "LOCAL";
+    }
+
+    function formatWallClockFromUtc(utcMs, offsetMin) {
+        const dt = new Date(utcMs + offsetMin * 60000);
+        return {
+            y: dt.getUTCFullYear(),
+            m: dt.getUTCMonth() + 1,
+            d: dt.getUTCDate(),
+            dow: dt.getUTCDay(),
+            h: dt.getUTCHours(),
+            mi: dt.getUTCMinutes(),
+            stamp: `${dt.getUTCFullYear()}${pad2(dt.getUTCMonth() + 1)}${pad2(dt.getUTCDate())}T${pad2(dt.getUTCHours())}${pad2(dt.getUTCMinutes())}00`,
+        };
+    }
+
+    /** Synthesize a compact RFC 5545 VTIMEZONE block for any IANA zone using Intl (cached per zone+anchorYear). */
+    function buildVtimezone(timeZone, year) {
+        if (!timeZone || timeZone === "UTC" || !isValidTimeZone(timeZone)) return [];
+        // Anchor DST transitions to year - 1 so every VEVENT DTSTART from Jan 1 of `year` onward
+        // is strictly preceded by an active STANDARD/DAYLIGHT observance (RFC 5545 §3.6.5).
+        const anchorYear = Math.max(1970, Number(year) - 1);
+        const cacheKey = `${timeZone}|${anchorYear}`;
+        const hit = vtimezoneCache.get(cacheKey);
+        if (hit) return hit;
+
+        const samples = [];
+        for (let mo = 0; mo <= 12; mo++) {
+            const ms = Date.UTC(anchorYear, mo, 1, 12, 0, 0);
+            samples.push({ ms, off: zoneOffsetAt(timeZone, ms) });
+        }
+
+        const transitions = [];
+        for (let i = 0; i < samples.length - 1; i++) {
+            if (samples[i].off === samples[i + 1].off) continue;
+            let lo = samples[i].ms;
+            let hi = samples[i + 1].ms;
+            const loOff = samples[i].off;
+            while (hi - lo > 60000) {
+                const mid = lo + Math.floor((hi - lo) / 120000) * 60000;
+                if (zoneOffsetAt(timeZone, mid) === loOff) lo = mid;
+                else hi = mid;
+            }
+            const fromOff = zoneOffsetAt(timeZone, hi - 60000);
+            const toOff = zoneOffsetAt(timeZone, hi);
+            if (fromOff === toOff) continue;
+            // RFC 5545 §3.6.5: DTSTART is the local wall-clock onset expressed in TZOFFSETFROM.
+            const onset = formatWallClockFromUtc(hi, fromOff);
+            const daysInMo = new Date(Date.UTC(onset.y, onset.m, 0)).getUTCDate();
+            const nth = onset.d + 7 > daysInMo ? -1 : Math.ceil(onset.d / 7);
+            transitions.push({
+                kind: toOff > fromOff ? "DAYLIGHT" : "STANDARD",
+                fromOff,
+                toOff,
+                tzName: zoneShortNameAt(timeZone, hi + 3600000),
+                dtstart: onset.stamp,
+                rrule: `FREQ=YEARLY;BYMONTH=${onset.m};BYDAY=${nth}${BYDAY[onset.dow]}`,
+            });
+        }
+
+        const out = ["BEGIN:VTIMEZONE", `TZID:${timeZone}`];
+        if (transitions.length === 0) {
+            const off = samples[0].off;
+            const tzName = zoneShortNameAt(timeZone, samples[0].ms);
+            out.push(
+                "BEGIN:STANDARD",
+                "DTSTART:19700101T000000",
+                `TZOFFSETFROM:${formatIcsOffset(off)}`,
+                `TZOFFSETTO:${formatIcsOffset(off)}`,
+                `TZNAME:${tzName}`,
+                "END:STANDARD",
+            );
+        } else {
+            for (const tr of transitions) {
+                out.push(
+                    `BEGIN:${tr.kind}`,
+                    `DTSTART:${tr.dtstart}`,
+                    `TZOFFSETFROM:${formatIcsOffset(tr.fromOff)}`,
+                    `TZOFFSETTO:${formatIcsOffset(tr.toOff)}`,
+                    `TZNAME:${tr.tzName}`,
+                    `RRULE:${tr.rrule}`,
+                    `END:${tr.kind}`,
+                );
+            }
+        }
+        out.push("END:VTIMEZONE");
+        return cachePut(vtimezoneCache, cacheKey, out);
+    }
+
+    /** Compact Monday-first summary like "Mon–Fri 9:30 AM–6 PM · Sat 10 AM–5 PM · Sun Closed". */
+    function formatCompactWeek(days) {
+        if (!Array.isArray(days)) return "";
+        const shortDays = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+        const order = [1, 2, 3, 4, 5, 6, 0];
+        const runs = [];
+        for (const d of order) {
+            const label = formatDay(days[d]);
+            const prev = runs[runs.length - 1];
+            if (prev && prev.label === label) prev.days.push(d);
+            else runs.push({ days: [d], label });
+        }
+        if (runs.length === 1) {
+            if (runs[0].label === "Unknown") return "";
+            return `Daily ${runs[0].label}`;
+        }
+        return runs
+            .filter((r) => r.label !== "Unknown")
+            .map((r) => {
+                const dayStr = r.days.length === 1
+                    ? shortDays[r.days[0]]
+                    : r.days.length === 2
+                        ? `${shortDays[r.days[0]]}, ${shortDays[r.days[1]]}`
+                        : `${shortDays[r.days[0]]}–${shortDays[r.days[r.days.length - 1]]}`;
+                return `${dayStr} ${r.label}`;
+            })
+            .join(" · ");
+    }
+
+    function pad2(n) {
+        return n < 10 ? `0${n}` : `${n}`;
+    }
+
+    function dateKey(y, m, d) {
+        return `${y}-${pad2(m)}-${pad2(d)}`;
+    }
+
+    /** Nth weekday of a 1-based month (nth > 0 for 1st/2nd/3rd/4th, -1 for last). */
+    function nthWeekdayOfMonth(year, month, dow, nth) {
+        if (nth > 0) {
+            const firstDow = new Date(Date.UTC(year, month - 1, 1)).getUTCDay();
+            const d = 1 + ((dow - firstDow + 7) % 7) + (nth - 1) * 7;
+            return { y: year, m: month, d, dow, key: dateKey(year, month, d) };
+        }
+        const lastDate = new Date(Date.UTC(year, month, 0));
+        const lastD = lastDate.getUTCDate();
+        const lastDow = lastDate.getUTCDay();
+        const d = lastD - ((lastDow - dow + 7) % 7);
+        return { y: year, m: month, d, dow, key: dateKey(year, month, d) };
+    }
+
+    function fixedHoliday(year, month, day, name, major) {
+        const dow = new Date(Date.UTC(year, month - 1, day)).getUTCDay();
+        return { y: year, m: month, d: day, dow, key: dateKey(year, month, day), name, major };
+    }
+
+    const HOLIDAY_MODES = new Set(["major", "us", "ca", "uk", "eu"]);
+
+    function isHolidayMode(mode) {
+        return HOLIDAY_MODES.has(mode);
+    }
+
+    /** Anonymous Gregorian algorithm for Easter Sunday (1-based month). */
+    function easterSunday(year) {
+        const a = year % 19;
+        const b = Math.floor(year / 100);
+        const c = year % 100;
+        const d = Math.floor(b / 4);
+        const e = b % 4;
+        const f = Math.floor((b + 8) / 25);
+        const g = Math.floor((b - f + 1) / 3);
+        const h = (19 * a + b - d - g + 15) % 30;
+        const i = Math.floor(c / 4);
+        const k = c % 4;
+        const l = (32 + 2 * e + 2 * i - h - k) % 7;
+        const m = Math.floor((a + 11 * h + 22 * l) / 451);
+        const month = Math.floor((h + l - 7 * m + 114) / 31);
+        const day = ((h + l - 7 * m + 114) % 31) + 1;
+        return { y: year, m: month, d: day };
+    }
+
+    function shiftHolidayDate(base, offsetDays, name, major = true) {
+        const dt = new Date(Date.UTC(base.y, base.m - 1, base.d + offsetDays));
+        const y = dt.getUTCFullYear();
+        const m = dt.getUTCMonth() + 1;
+        const d = dt.getUTCDate();
+        return { y, m, d, dow: dt.getUTCDay(), key: dateKey(y, m, d), name, major };
+    }
+
+    /** Push a fixed-date holiday plus its Friday/Monday US federal observed day if it falls on a weekend. */
+    function fixedUsWithObserved(list, year, month, day, name, major) {
+        const literal = fixedHoliday(year, month, day, name, major);
+        list.push(literal);
+        if (literal.dow === 6) {
+            const obs = shiftHolidayDate(literal, -1, `${name} (Observed)`, major);
+            if (obs.y === year) list.push(obs);
+        } else if (literal.dow === 0) {
+            const obs = shiftHolidayDate(literal, 1, `${name} (Observed)`, major);
+            if (obs.y === year) list.push(obs);
+        }
+    }
+
+    /** Push a UK fixed holiday plus substitute weekday(s) when it lands on a weekend. */
+    function addUkSubstitute(list, year, month, day, name, takenKeys) {
+        const literal = fixedHoliday(year, month, day, name, true);
+        list.push(literal);
+        takenKeys.add(literal.key);
+        if (literal.dow === 6 || literal.dow === 0) {
+            let offset = literal.dow === 6 ? 2 : 1;
+            let cand = shiftHolidayDate(literal, offset, `${name} (Substitute)`, true);
+            while (takenKeys.has(cand.key) || cand.dow === 6 || cand.dow === 0) {
+                offset += 1;
+                cand = shiftHolidayDate(literal, offset, `${name} (Substitute)`, true);
+            }
+            if (cand.y === year) {
+                list.push(cand);
+                takenKeys.add(cand.key);
+            }
+        }
+    }
+
+    /** Last Monday strictly before May 25 (Canada Victoria Day). */
+    function victoriaDay(year) {
+        const dt = new Date(Date.UTC(year, 4, 24));
+        const dow = dt.getUTCDay();
+        const d = 24 - ((dow - 1 + 7) % 7);
+        return { y: year, m: 5, d, dow: 1, key: dateKey(year, 5, d), name: "Victoria Day", major: true };
+    }
+
+    /** Deduplicate holidays by date key (keeping the first entry if two coincide) and sort chronologically. */
+    function finalizeHolidayList(raw) {
+        const seen = new Set();
+        const out = [];
+        for (const h of raw) {
+            if (seen.has(h.key)) continue;
+            seen.add(h.key);
+            out.push(h);
+        }
+        return out.sort((a, b) => a.key.localeCompare(b.key));
+    }
+
+    /** Holidays for a calendar year (cached). mode: "major" | "us" | "ca" | "uk" | "eu". */
+    function holidaysForYear(year, mode = "us") {
+        if (!isHolidayMode(mode)) return [];
+        const cacheKey = `${year}|${mode}`;
+        const hit = holidayYearCache.get(cacheKey);
+        if (hit) return hit;
+
+        const list = [];
+        if (mode === "major" || mode === "us") {
+            fixedUsWithObserved(list, year, 1, 1, "New Year's Day", true);
+            // If next year's Jan 1 is a Saturday, Dec 31 of `year` is the federal observed New Year's Day.
+            if (new Date(Date.UTC(year + 1, 0, 1)).getUTCDay() === 6) {
+                list.push(fixedHoliday(year, 12, 31, "New Year's Day (Observed)", true));
+            }
+            list.push(
+                { ...nthWeekdayOfMonth(year, 1, 1, 3), name: "Martin Luther King Jr. Day", major: false },
+                { ...nthWeekdayOfMonth(year, 2, 1, 3), name: "Presidents' Day", major: false },
+                { ...nthWeekdayOfMonth(year, 5, 1, -1), name: "Memorial Day", major: true },
+            );
+            fixedUsWithObserved(list, year, 6, 19, "Juneteenth", false);
+            fixedUsWithObserved(list, year, 7, 4, "Independence Day", true);
+            list.push(
+                { ...nthWeekdayOfMonth(year, 9, 1, 1), name: "Labor Day", major: true },
+                { ...nthWeekdayOfMonth(year, 10, 1, 2), name: "Columbus Day", major: false },
+            );
+            fixedUsWithObserved(list, year, 11, 11, "Veterans Day", false);
+            list.push({ ...nthWeekdayOfMonth(year, 11, 4, 4), name: "Thanksgiving Day", major: true });
+            fixedUsWithObserved(list, year, 12, 25, "Christmas Day", true);
+            const filtered = mode === "major" ? list.filter((h) => h.major) : list;
+            return cachePut(holidayYearCache, cacheKey, finalizeHolidayList(filtered));
+        }
+
+        const easter = easterSunday(year);
+        if (mode === "ca") {
+            list.push(
+                fixedHoliday(year, 1, 1, "New Year's Day", true),
+                shiftHolidayDate(easter, -2, "Good Friday", true),
+                victoriaDay(year),
+                fixedHoliday(year, 7, 1, "Canada Day", true),
+                { ...nthWeekdayOfMonth(year, 9, 1, 1), name: "Labour Day", major: true },
+                fixedHoliday(year, 9, 30, "Truth & Reconciliation Day", true),
+                { ...nthWeekdayOfMonth(year, 10, 1, 2), name: "Thanksgiving", major: true },
+                fixedHoliday(year, 11, 11, "Remembrance Day", true),
+                fixedHoliday(year, 12, 25, "Christmas Day", true),
+            );
+            return cachePut(holidayYearCache, cacheKey, finalizeHolidayList(list));
+        }
+
+        if (mode === "uk") {
+            const taken = new Set();
+            addUkSubstitute(list, year, 1, 1, "New Year's Day", taken);
+            const gf = shiftHolidayDate(easter, -2, "Good Friday", true);
+            const em = shiftHolidayDate(easter, 1, "Easter Monday", true);
+            list.push(
+                gf,
+                em,
+                { ...nthWeekdayOfMonth(year, 5, 1, 1), name: "Early May Bank Holiday", major: true },
+                { ...nthWeekdayOfMonth(year, 5, 1, -1), name: "Spring Bank Holiday", major: true },
+                { ...nthWeekdayOfMonth(year, 8, 1, -1), name: "Summer Bank Holiday", major: true },
+            );
+            addUkSubstitute(list, year, 12, 25, "Christmas Day", taken);
+            addUkSubstitute(list, year, 12, 26, "Boxing Day", taken);
+            return cachePut(holidayYearCache, cacheKey, finalizeHolidayList(list));
+        }
+
+        // "eu": widely observed European public holidays
+        list.push(
+            fixedHoliday(year, 1, 1, "New Year's Day", true),
+            shiftHolidayDate(easter, -2, "Good Friday", true),
+            shiftHolidayDate(easter, 1, "Easter Monday", true),
+            fixedHoliday(year, 5, 1, "Labour Day", true),
+            shiftHolidayDate(easter, 39, "Ascension Day", true),
+            shiftHolidayDate(easter, 50, "Whit Monday", true),
+            fixedHoliday(year, 12, 25, "Christmas Day", true),
+            fixedHoliday(year, 12, 26, "St. Stephen's Day", true),
+        );
+        return cachePut(holidayYearCache, cacheKey, finalizeHolidayList(list));
+    }
+
+    /** Backwards-compatible alias for US holidays (returns 6 major or 11 federal + observed weekend dates). */
+    function usHolidaysForYear(year, mode = "us") {
+        return holidaysForYear(year, mode);
+    }
+
+    /** Upcoming holidays between startDate (inclusive) and startDate + daysAhead. */
+    function upcomingHolidays(startDate, daysAhead = 400, mode = "us") {
+        if (!isHolidayMode(mode)) return [];
+        const startMs = Date.UTC(startDate.y, startDate.m - 1, startDate.d);
+        const endMs = startMs + daysAhead * 86400000;
+        const years = [startDate.y, startDate.y + 1, startDate.y + 2];
+        const out = [];
+        for (const yr of years) {
+            for (const h of holidaysForYear(yr, mode)) {
+                const ms = Date.UTC(h.y, h.m - 1, h.d);
+                if (ms >= startMs && ms <= endMs) out.push(h);
+            }
+        }
+        return out;
+    }
+
+    /** Look up a holiday by "YYYY-MM-DD" date key. */
+    function holidayOnDateKey(key, mode = "us") {
+        const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(key || ""));
+        if (!m || !isHolidayMode(mode)) return null;
+        return holidaysForYear(Number(m[1]), mode).find((h) => h.key === key) || null;
+    }
+
+    function icsDate(date, offsetDays = 0) {
+        const dt = new Date(Date.UTC(date.y, date.m - 1, date.d + offsetDays));
+        return `${dt.getUTCFullYear()}${pad2(dt.getUTCMonth() + 1)}${pad2(dt.getUTCDate())}`;
+    }
+
+    function icsLocal(date, minutes) {
+        const dt = new Date(Date.UTC(date.y, date.m - 1, date.d) + minutes * 60000);
+        return `${dt.getUTCFullYear()}${pad2(dt.getUTCMonth() + 1)}${pad2(dt.getUTCDate())}` +
+            `T${pad2(dt.getUTCHours())}${pad2(dt.getUTCMinutes())}00`;
+    }
+
+    /** RFC 5545 §3.2.19: UTC uses trailing Z without TZID; IANA zones use TZID. */
+    function icsDateTimeProp(prop, timeZone, date, minutes) {
+        const stamp = icsLocal(date, minutes);
+        return timeZone === "UTC" ? `${prop}:${stamp}Z` : `${prop};TZID=${timeZone}:${stamp}`;
+    }
+
+    function icsUtc(date) {
+        return date.toISOString().replace(/[-:]/g, "").replace(/\.\d{3}/, "");
+    }
+
+    function escapeText(value) {
+        return String(value == null ? "" : value)
+            .replace(/\\/g, "\\\\")
+            .replace(/;/g, "\\;")
+            .replace(/,/g, "\\,")
+            .replace(/\r?\n/g, "\\n");
+    }
+
+    const ASCII_LINE_RE = /^[\x20-\x7e]*$/;
+
+    function utf8ByteLength(str) {
+        let bytes = 0;
+        for (let i = 0; i < str.length; i++) {
+            const code = str.charCodeAt(i);
+            if (code < 0x80) bytes += 1;
+            else if (code < 0x800) bytes += 2;
+            else if (code >= 0xd800 && code <= 0xdbff) { bytes += 4; i += 1; }
+            else bytes += 3;
+        }
+        return bytes;
+    }
+
+    /** Fold lines at 75 octets (RFC 5545 §3.1) without splitting UTF-8 characters or per-char concat. */
+    function foldLine(line) {
+        const len = line.length;
+        if (len <= 75 && ASCII_LINE_RE.test(line)) return line;
+        if (ASCII_LINE_RE.test(line)) {
+            const out = [line.slice(0, 75)];
+            for (let i = 75; i < len; i += 74) out.push(line.slice(i, i + 74));
+            return out.join("\r\n ");
+        }
+        if (utf8ByteLength(line) <= 75) return line;
+        const out = [];
+        let start = 0;
+        let bytes = 0;
+        let limit = 75;
+        for (let i = 0; i < len; ) {
+            const code = line.charCodeAt(i);
+            let step = 1;
+            let n;
+            if (code < 0x80) n = 1;
+            else if (code < 0x800) n = 2;
+            else if (code >= 0xd800 && code <= 0xdbff && i + 1 < len) { n = 4; step = 2; }
+            else n = 3;
+            if (bytes + n > limit) {
+                out.push(line.slice(start, i));
+                start = i;
+                bytes = 0;
+                limit = 74; // continuation lines start with a space
+            }
+            bytes += n;
+            i += step;
+        }
+        if (start < len) out.push(line.slice(start));
+        return out.join("\r\n ");
+    }
+
+    function hash(str) {
+        let h = 0x811c9dc5;
+        for (let i = 0; i < str.length; i++) {
+            h ^= str.charCodeAt(i);
+            h = Math.imul(h, 0x01000193);
+        }
+        return (h >>> 0).toString(16).padStart(8, "0");
+    }
+
+    function slugify(s) {
+        return clean(s).toLowerCase().normalize("NFKD").replace(/[\u0300-\u036f]/g, "")
+            .replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 60) || "place";
+    }
+
+    function escapeParam(value) {
+        return clean(value).replace(/"/g, "'").replace(/[\r\n]/g, " ").slice(0, 200);
+    }
+
+    function preparePlaceMeta(opts, now, timeZone, today) {
+        const name = clean(opts.name).slice(0, 160) || "Place";
+        const address = clean(opts.address).slice(0, 240);
+        const safeUrl = sanitizeHttpsUrl(opts.url);
+        const safeSiteUrl = sanitizeHttpsUrl(opts.siteUrl);
+        const lat = Number(opts.lat);
+        const lng = Number(opts.lng);
+        const hasGeo = opts.lat !== null && opts.lat !== undefined && opts.lat !== "" &&
+            opts.lng !== null && opts.lng !== undefined && opts.lng !== "" &&
+            Number.isFinite(lat) && Number.isFinite(lng) && Math.abs(lat) <= 90 && Math.abs(lng) <= 180;
+        const appleMapsUrl = hasGeo
+            ? `https://maps.apple.com/?ll=${lat.toFixed(6)},${lng.toFixed(6)}&q=${encodeURIComponent(name)}`
+            : "";
+        const key = String(opts.key || `${name}|${address}`);
+        const asOf = `${today.y}-${pad2(today.m)}-${pad2(today.d)}`;
+
+        const hasOsmPh = Array.isArray(opts.publicHoliday);
+        const rawHolidayOpt = opts.holidays === undefined ? "" : String(opts.holidays);
+        const holidayMode = rawHolidayOpt === "none"
+            ? ""
+            : (isHolidayMode(rawHolidayOpt)
+                ? rawHolidayOpt
+                : (hasOsmPh ? "us" : ""));
+        const holidayRanges = hasOsmPh && !isHolidayMode(rawHolidayOpt)
+            ? opts.publicHoliday
+            : [];
+        const holidaysList = holidayMode ? upcomingHolidays(today, 400, holidayMode) : [];
+
+        const holidayNotes = {
+            major: "Holidays: Marked closed on 6 major US holidays (plus observed weekend dates). Double-check holiday weekend hours before going.",
+            us: hasOsmPh && !rawHolidayOpt
+                ? "Holidays: Marked closed on US federal holidays (per OpenStreetMap, plus observed dates). Double-check holiday weekend hours before going."
+                : "Holidays: Marked closed on 11 US federal holidays (plus observed weekend dates). Double-check holiday weekend hours before going.",
+            ca: "Holidays: Marked closed on Canada statutory holidays. Double-check provincial and holiday weekend hours before going.",
+            uk: "Holidays: Marked closed on UK bank holidays (including substitute weekdays). Double-check holiday hours before going.",
+            eu: "Holidays: Marked closed on major EU public holidays. Double-check local holiday hours before going.",
+        };
+
+        let holidayPolicyNote;
+        if (holidayMode && holidayRanges.length > 0) {
+            holidayPolicyNote = `Holidays: Modified public holiday hours (${formatDay(holidayRanges)}) on public holidays. Double-check holiday weekend hours before going.`;
+        } else if (holidayNotes[holidayMode]) {
+            holidayPolicyNote = holidayNotes[holidayMode];
+        } else {
+            holidayPolicyNote = "Holidays: Regular weekly hours only — holiday and long-weekend hours may differ. Check before going.";
+        }
+
+        const weekLines = formatWeek(opts.days);
+        const escapedDescTail = escapeText([
+            "Shown as Free on your calendar (does not block your schedule).",
+            "",
+            `Weekly hours (as of ${asOf}):`,
+            ...weekLines,
+            "",
+            holidayPolicyNote,
+            ...(appleMapsUrl || safeUrl || safeSiteUrl ? [""] : []),
+            ...(appleMapsUrl ? [`Apple Maps: ${appleMapsUrl}`] : []),
+            ...(safeUrl ? [`Google Maps: ${safeUrl}`] : []),
+            ...(safeSiteUrl ? [`View or share calendar: ${safeSiteUrl}`] : []),
+        ].join("\n"));
+
+        return {
+            name,
+            address,
+            escapedLocation: address ? `LOCATION:${escapeText(address)}` : "",
+            geoLine: hasGeo ? `GEO:${lat.toFixed(6)};${lng.toFixed(6)}` : "",
+            structuredLoc: hasGeo
+                ? `X-APPLE-STRUCTURED-LOCATION;VALUE=URI;X-ADDRESS="${escapeParam(address || name)}";X-APPLE-RADIUS=72;X-TITLE="${escapeParam(name)}":geo:${lat.toFixed(6)},${lng.toFixed(6)}`
+                : "",
+            safeUrl,
+            urlLine: safeUrl ? `URL:${safeUrl}` : "",
+            uidHash: hash(key),
+            holidayPolicyNote,
+            holidayRanges,
+            holidaysList,
+            escapedDescTail,
+        };
+    }
+
+    /** Append all VEVENT lines for one place directly into `lines` (no double folding or regex scraping). */
+    function appendPlaceEventLines(opts, { timeZone, today, dtstamp, emitEmptyNotice = true }, lines) {
+        const meta = preparePlaceMeta(opts, null, timeZone, today);
+        const todayMs = Date.UTC(today.y, today.m - 1, today.d);
+        const todayDow = new Date(todayMs).getUTCDay();
+
+        const appendEventLocationAndMeta = (headline) => {
+            if (meta.escapedLocation) lines.push(meta.escapedLocation);
+            if (meta.geoLine) lines.push(meta.geoLine, meta.structuredLoc);
+            lines.push(
+                `DESCRIPTION:${escapeText(headline)}\\n${meta.escapedDescTail}`,
+                "CATEGORIES:Opening Hours",
+                "STATUS:CONFIRMED",
+            );
+            if (meta.urlLine) lines.push(meta.urlLine);
+            lines.push("TRANSP:TRANSPARENT", "END:VEVENT");
+        };
+
+        const groups = groupWeek(opts.days);
+        const excludedKeys = meta.holidaysList.length ? new Set(meta.holidaysList.map((h) => h.key)) : null;
+        const openWeekdays = new Set();
+        let eventCount = 0;
+        const regularHeadline = `${meta.name} — Opening hours`;
+
+        for (const g of groups) {
+            eventCount += 1;
+            for (const d of g.days) openWeekdays.add(d);
+            // First non-excluded date on or after today that falls on one of the group's days,
+            // so DTSTART is always a real open occurrence and never collides with an EXDATE.
+            let offset = 0;
+            let baseMs = todayMs;
+            while (offset < 370) {
+                const candDow = (todayDow + offset) % 7;
+                if (g.days.includes(candDow)) {
+                    baseMs = todayMs + offset * 86400000;
+                    if (!excludedKeys) break;
+                    const dt = new Date(baseMs);
+                    const candKey = dateKey(dt.getUTCFullYear(), dt.getUTCMonth() + 1, dt.getUTCDate());
+                    if (!excludedKeys.has(candKey)) break;
+                }
+                offset += 1;
+            }
+            const baseDt = new Date(baseMs);
+            const base = { y: baseDt.getUTCFullYear(), m: baseDt.getUTCMonth() + 1, d: baseDt.getUTCDate() };
+            const byday = g.days.map((d) => BYDAY[d]).join(",");
+            const summaryLabel = g.start === 0 && g.end >= 1440 ? `${meta.name} (Open 24h)` : `${meta.name} (Open)`;
+            lines.push(
+                "BEGIN:VEVENT",
+                `UID:${meta.uidHash}-${byday.replace(/,/g, "")}-${g.start}-${g.end}@9-5.app`,
+                `DTSTAMP:${dtstamp}`,
+                icsDateTimeProp("DTSTART", timeZone, base, g.start),
+                icsDateTimeProp("DTEND", timeZone, base, g.end),
+                `RRULE:FREQ=WEEKLY;BYDAY=${byday}`,
+            );
+            for (const h of meta.holidaysList) {
+                if (g.days.includes(h.dow) && Date.UTC(h.y, h.m - 1, h.d) > baseMs) {
+                    lines.push(icsDateTimeProp("EXDATE", timeZone, h, g.start));
+                }
+            }
+            lines.push(`SUMMARY:${escapeText(summaryLabel)}`);
+            appendEventLocationAndMeta(regularHeadline);
+        }
+
+        // Emit explicit holiday exceptions (either all-day Closed notice or modified holiday hours)
+        // for upcoming holidays when the place would normally be open (or has holiday hours).
+        for (const h of meta.holidaysList) {
+            if (meta.holidayRanges.length > 0) {
+                for (const r of meta.holidayRanges) {
+                    eventCount += 1;
+                    lines.push(
+                        "BEGIN:VEVENT",
+                        `UID:${meta.uidHash}-hol-${h.key}-${r.start}-${r.end}@9-5.app`,
+                        `DTSTAMP:${dtstamp}`,
+                        icsDateTimeProp("DTSTART", timeZone, h, r.start),
+                        icsDateTimeProp("DTEND", timeZone, h, r.end),
+                        `SUMMARY:${escapeText(`${meta.name} — Holiday Hours (${h.name})`)}`,
+                    );
+                    appendEventLocationAndMeta(`${meta.name} — Holiday hours for ${h.name} (${formatDay([r])})`);
+                }
+            } else if (openWeekdays.has(h.dow)) {
+                eventCount += 1;
+                lines.push(
+                    "BEGIN:VEVENT",
+                    `UID:${meta.uidHash}-hol-${h.key}-closed@9-5.app`,
+                    `DTSTAMP:${dtstamp}`,
+                    `DTSTART;VALUE=DATE:${icsDate(h, 0)}`,
+                    `DTEND;VALUE=DATE:${icsDate(h, 1)}`,
+                    `SUMMARY:${escapeText(`${meta.name} — Closed (${h.name})`)}`,
+                );
+                appendEventLocationAndMeta(`${meta.name} — Marked closed for ${h.name}`);
+            }
+        }
+
+        // RFC 5545 §3.6 requires at least one component inside VCALENDAR. If a place has no open hours
+        // (e.g. a subscribed business later closed), emit a single Free notice so clients refresh cleanly.
+        if (eventCount === 0 && emitEmptyNotice) {
+            eventCount = 1;
+            lines.push(
+                "BEGIN:VEVENT",
+                `UID:${meta.uidHash}-no-hours@9-5.app`,
+                `DTSTAMP:${dtstamp}`,
+                `DTSTART;VALUE=DATE:${icsDate(today, 0)}`,
+                `DTEND;VALUE=DATE:${icsDate(today, 1)}`,
+                `SUMMARY:${escapeText(`${meta.name} — Hours Not Listed`)}`,
+            );
+            appendEventLocationAndMeta(`${meta.name} — No opening hours currently listed`);
+        }
+
+        return { meta, eventCount };
+    }
+
+    /**
+     * Build an .ics calendar with one weekly recurring event per group of
+     * identical opening ranges, plus optional holiday exclusions/overrides,
+     * RFC 5545 VTIMEZONE, RFC 7986 calendar metadata/color, and Apple Maps GEO metadata.
+     * opts: { name, address, url, siteUrl, feedUrl, lat, lng, days, timeZone, key, now, refresh, holidays, publicHoliday }
+     */
+    function buildIcs(opts) {
+        const timeZone = isValidTimeZone(opts.timeZone) ? opts.timeZone : "UTC";
+        const now = opts.now || new Date();
+        const today = localToday(now, timeZone);
+        const dtstamp = icsUtc(now);
+        const safeFeedUrl = sanitizeHttpsUrl(opts.feedUrl);
+        const eventLines = [];
+        const { meta } = appendPlaceEventLines(opts, { timeZone, today, dtstamp, emitEmptyNotice: true }, eventLines);
+
+        const compactSummary = formatCompactWeek(opts.days);
+        const calDesc = `${meta.name} opening hours${compactSummary ? ` (${compactSummary})` : ""} — shown as Free. ${meta.holidayPolicyNote}`;
+        const calName = escapeText(`${meta.name} — Hours`);
+
+        const lines = [
+            "BEGIN:VCALENDAR",
+            "VERSION:2.0",
+            "PRODID:-//9-5.app//9-5//EN",
+            "CALSCALE:GREGORIAN",
+            "METHOD:PUBLISH",
+            `NAME:${calName}`,
+            `X-WR-CALNAME:${calName}`,
+            `DESCRIPTION:${escapeText(calDesc)}`,
+            `X-WR-CALDESC:${escapeText(calDesc)}`,
+            `X-WR-TIMEZONE:${timeZone}`,
+            "COLOR:#2d6a4f",
+            "X-APPLE-CALENDAR-COLOR:#2D6A4F",
+        ];
+        if (safeFeedUrl) lines.push(`SOURCE;VALUE=URI:${safeFeedUrl}`);
+        if (opts.refresh && REFRESH_RE.test(opts.refresh)) {
+            lines.push(`REFRESH-INTERVAL;VALUE=DURATION:${opts.refresh}`, `X-PUBLISHED-TTL:${opts.refresh}`);
+        }
+        const vtzLines = buildVtimezone(timeZone, today.y);
+        if (vtzLines.length) lines.push(...vtzLines);
+        lines.push(...eventLines, "END:VCALENDAR");
+        return lines.map(foldLine).join("\r\n") + "\r\n";
+    }
+
+    /**
+     * Build a single combined RFC 5545 .ics calendar for multiple places (up to 8).
+     * Deduplicates VTIMEZONE blocks across places and emits VEVENTs directly with a single fold pass.
+     */
+    function buildBundleIcs(opts) {
+        const places = Array.isArray(opts.places) ? opts.places.slice(0, 8) : [];
+        if (places.length === 1) {
+            const p = places[0];
+            return buildIcs({
+                ...p,
+                timeZone: isValidTimeZone(p.timeZone) ? p.timeZone : opts.timeZone,
+                siteUrl: opts.siteUrl || p.siteUrl,
+                feedUrl: opts.feedUrl,
+                now: opts.now,
+                refresh: opts.refresh,
+                holidays: opts.holidays,
+            });
+        }
+        const now = opts.now || new Date();
+        const dtstamp = icsUtc(now);
+        const calLabel = clean(opts.name).slice(0, 120) || (places.length ? `9–5 — Saved Places (${places.length})` : "9–5 — Saved Places");
+        const primaryTz = places.map((p) => (isValidTimeZone(p.timeZone) ? p.timeZone : "")).find(Boolean)
+            || (isValidTimeZone(opts.timeZone) ? opts.timeZone : "UTC");
+        const safeFeedUrl = sanitizeHttpsUrl(opts.feedUrl);
+        const placeNames = places.map((p) => clean(p.name)).filter(Boolean);
+        const calDesc = `Opening hours for ${placeNames.join(", ") || "saved places"} (shown as Free).`;
+
+        const lines = [
+            "BEGIN:VCALENDAR",
+            "VERSION:2.0",
+            "PRODID:-//9-5.app//9-5//EN",
+            "CALSCALE:GREGORIAN",
+            "METHOD:PUBLISH",
+            `NAME:${escapeText(calLabel)}`,
+            `X-WR-CALNAME:${escapeText(calLabel)}`,
+            `DESCRIPTION:${escapeText(calDesc)}`,
+            `X-WR-CALDESC:${escapeText(calDesc)}`,
+            `X-WR-TIMEZONE:${primaryTz}`,
+            "COLOR:#2d6a4f",
+            "X-APPLE-CALENDAR-COLOR:#2D6A4F",
+        ];
+        if (safeFeedUrl) lines.push(`SOURCE;VALUE=URI:${safeFeedUrl}`);
+        if (opts.refresh && REFRESH_RE.test(opts.refresh)) {
+            lines.push(`REFRESH-INTERVAL;VALUE=DURATION:${opts.refresh}`, `X-PUBLISHED-TTL:${opts.refresh}`);
+        }
+
+        const seenTz = new Set();
+        const todayByTz = new Map();
+        const eventsOut = [];
+
+        for (const p of places) {
+            const tz = isValidTimeZone(p.timeZone) ? p.timeZone : primaryTz;
+            let today = todayByTz.get(tz);
+            if (!today) {
+                today = localToday(now, tz);
+                todayByTz.set(tz, today);
+            }
+            if (tz !== "UTC" && !seenTz.has(tz)) {
+                seenTz.add(tz);
+                lines.push(...buildVtimezone(tz, today.y));
+            }
+            appendPlaceEventLines(
+                { ...p, siteUrl: opts.siteUrl || p.siteUrl, holidays: opts.holidays },
+                { timeZone: tz, today, dtstamp, emitEmptyNotice: true },
+                eventsOut,
+            );
+        }
+
+        if (eventsOut.length === 0) {
+            return buildIcs({
+                name: calLabel,
+                days: new Array(7).fill(undefined),
+                timeZone: primaryTz,
+                siteUrl: opts.siteUrl,
+                feedUrl: opts.feedUrl,
+                now,
+                refresh: opts.refresh,
+            });
+        }
+
+        lines.push(...eventsOut, "END:VCALENDAR");
+        return lines.map(foldLine).join("\r\n") + "\r\n";
+    }
+
+    return {
+        DAY_NAMES,
+        clean,
+        isValidFeedId,
+        sourceForPlaceId,
+        parseBundleIds,
+        googleSearchUrl,
+        sitePlaceUrl,
+        hasOpenHours,
+        parseDayHours,
+        parseWeek,
+        periodsToDays,
+        parseOsmOpeningHours,
+        parseOsmOpeningHoursFull,
+        formatOsmAddress,
+        groupWeek,
+        formatMinutes,
+        formatDay,
+        formatWeek,
+        formatCompactWeek,
+        buildVtimezone,
+        isValidTimeZone,
+        sanitizeHttpsUrl,
+        offsetToTimeZone,
+        isHolidayMode,
+        holidaysForYear,
+        usHolidaysForYear,
+        upcomingHolidays,
+        holidayOnDateKey,
+        buildIcs,
+        buildBundleIcs,
+        slugify,
+        hash,
+    };
+});

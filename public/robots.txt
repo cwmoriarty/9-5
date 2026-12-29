@@ -1,0 +1,4 @@
+User-agent: *
+Disallow: /hours/place
+Disallow: /hours/resolve
+Disallow: /hours/mapkit-token

@@ -1,0 +1,21 @@
+{
+  "name": "nine-to-five",
+  "main": "worker.js",
+  "compatibility_date": "2025-01-01",
+  "routes": [
+    { "pattern": "9-5.app/*", "zone_name": "9-5.app" },
+    { "pattern": "www.9-5.app/*", "zone_name": "9-5.app" }
+  ],
+  "kv_namespaces": [
+    {
+      "binding": "HOURS_KV",
+      "id": "cbe8fe8f495b4462a71674d21cb4c48c"
+    }
+  ],
+  "observability": {
+    "enabled": true,
+    "traces": {
+      "enabled": true
+    }
+  }
+}

@@ -1,0 +1,302 @@
+"use strict";
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const HC = require("../hourscal");
+
+// aria-label from the Beverly Bootstraps place page (narrow no-break spaces included).
+const BEVERLY = "Sunday, Closed; Monday, 9:30\u202fAM to 6\u202fPM; Tuesday, 9:30\u202fAM to 6\u202fPM; " +
+    "Wednesday, 9:30\u202fAM to 6\u202fPM; Thursday, 9:30\u202fAM to 6\u202fPM; Friday, 9:30\u202fAM to 6\u202fPM; " +
+    "Saturday, 10\u202fAM to 5\u202fPM. Hide open hours for the week";
+const NOW = new Date("2026-11-29T19:46:00Z"); // Sunday 2:46 PM in New York
+
+test("parses the Maps aria-label", () => {
+    const { days, found } = HC.parseWeek(BEVERLY);
+    assert.equal(found, 7);
+    assert.deepEqual(days[0], []);
+    assert.deepEqual(days[1], [{ start: 570, end: 1080 }]);
+    assert.deepEqual(days[6], [{ start: 600, end: 1020 }]);
+});
+
+test("parses table rows with en dashes, split shifts, overnight, 24h", () => {
+    const { days } = HC.parseWeek([
+        ["Monday", "11\u202fAM\u20132\u202fPM, 5\u20139\u202fPM"],
+        ["Tuesday", "6\u202fPM\u20132\u202fAM"],
+        ["Wednesday", "Open 24 hours"],
+        ["Thursday(Thanksgiving)", "9\u202fAM\u20132\u202fPM"],
+        ["Friday", "09:00\u201317:30"],
+        ["Saturday", "Hours might differ"],
+        ["Sunday", "12\u202fPM\u201312\u202fAM"],
+    ]);
+    assert.deepEqual(days[1], [{ start: 660, end: 840 }, { start: 1020, end: 1260 }]);
+    assert.deepEqual(days[2], [{ start: 1080, end: 1560 }]);
+    assert.deepEqual(days[3], [{ start: 0, end: 1440 }]);
+    assert.deepEqual(days[4], [{ start: 540, end: 840 }]);
+    assert.deepEqual(days[5], [{ start: 540, end: 1050 }]);
+    assert.equal(days[6], undefined);
+    assert.deepEqual(days[0], [{ start: 720, end: 1440 }]);
+});
+
+test("groups identical ranges into one weekly event", () => {
+    const groups = HC.groupWeek(HC.parseWeek(BEVERLY).days);
+    assert.deepEqual(groups, [
+        { start: 570, end: 1080, days: [1, 2, 3, 4, 5] },
+        { start: 600, end: 1020, days: [6] },
+    ]);
+});
+
+test("builds an .ics with weekly RRULEs, VTIMEZONE, GEO/Apple Maps card, color, and place name", () => {
+    const ics = HC.buildIcs({
+        name: "Beverly Bootstraps Thrift Shop",
+        address: "198 Rantoul St, Beverly, MA 01915",
+        url: "https://www.google.com/maps/place/Beverly+Bootstraps",
+        siteUrl: "https://9-5.app/?name=Beverly+Bootstraps&place=ChIJ123",
+        feedUrl: "https://9-5.app/hours/ChIJ123.ics",
+        lat: 42.5517,
+        lng: -70.8832,
+        days: HC.parseWeek(BEVERLY).days,
+        timeZone: "America/New_York",
+        key: "0x89e3:0x1",
+        now: NOW,
+    });
+    const unfolded = ics.replace(/\r\n /g, "");
+    assert.match(ics, /^BEGIN:VCALENDAR\r\n/);
+    assert.match(unfolded, /NAME:Beverly Bootstraps Thrift Shop — Hours\r\n/);
+    assert.match(unfolded, /X-WR-CALNAME:Beverly Bootstraps Thrift Shop — Hours\r\n/);
+    assert.match(unfolded, /COLOR:#2d6a4f\r\n/);
+    assert.match(unfolded, /X-APPLE-CALENDAR-COLOR:#2D6A4F\r\n/);
+    assert.match(unfolded, /SOURCE;VALUE=URI:https:\/\/9-5\.app\/hours\/ChIJ123\.ics\r\n/);
+    assert.match(unfolded, /BEGIN:VTIMEZONE\r\nTZID:America\/New_York\r\n/);
+    assert.match(unfolded, /BEGIN:DAYLIGHT\r\nDTSTART:20250309T020000\r\nTZOFFSETFROM:-0500\r\nTZOFFSETTO:-0400\r\n/);
+    assert.match(unfolded, /BEGIN:STANDARD\r\nDTSTART:20251102T020000\r\nTZOFFSETFROM:-0400\r\nTZOFFSETTO:-0500\r\n/);
+    assert.match(unfolded, /SUMMARY:Beverly Bootstraps Thrift Shop \(Open\)\r\n/);
+    assert.match(unfolded, /GEO:42\.551700;-70\.883200\r\n/);
+    assert.match(unfolded, /X-APPLE-STRUCTURED-LOCATION;VALUE=URI;X-ADDRESS="198 Rantoul St, Beverly, MA 01915";X-APPLE-RADIUS=72;X-TITLE="Beverly Bootstraps Thrift Shop":geo:42\.551700,-70\.883200\r\n/);
+    assert.match(unfolded, /https:\/\/maps\.apple\.com\/\?ll=42\.551700\\,-70\.883200/);
+    assert.match(ics, /DTSTART;TZID=America\/New_York:20261130T093000\r\n/);
+    assert.match(ics, /DTEND;TZID=America\/New_York:20261130T180000\r\n/);
+    assert.match(ics, /RRULE:FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR\r\n/);
+    assert.match(ics, /DTSTART;TZID=America\/New_York:20261205T100000\r\n/);
+    assert.match(ics, /RRULE:FREQ=WEEKLY;BYDAY=SA\r\n/);
+    assert.match(unfolded, /LOCATION:198 Rantoul St\\, Beverly\\, MA 01915\r\n/);
+    assert.match(unfolded, /Holiday and long-weekend hours may differ/i);
+    assert.match(unfolded, /https:\/\/9-5\.app\/\?name=Beverly\+Bootstraps&place=ChIJ123/);
+    assert.equal((ics.match(/BEGIN:VEVENT/g) || []).length, 2);
+    assert.match(ics, /TRANSP:TRANSPARENT/);
+    for (const line of ics.split("\r\n")) {
+        assert.ok(Buffer.byteLength(line) <= 75, `line too long: ${line}`);
+    }
+});
+
+test("buildVtimezone handles DST, non-DST, half-hour, and UTC zones and formatCompactWeek summarizes hours", () => {
+    assert.deepEqual(HC.buildVtimezone("UTC", 2026), []);
+    const kolkata = HC.buildVtimezone("Asia/Kolkata", 2026).join("\n");
+    assert.match(kolkata, /TZOFFSETFROM:\+0530\nTZOFFSETTO:\+0530/);
+    const london = HC.buildVtimezone("Europe/London", 2026).join("\n");
+    assert.match(london, /BYMONTH=3;BYDAY=-1SU/);
+    assert.match(london, /BYMONTH=10;BYDAY=-1SU/);
+    // Jan 1, 2027 check (Northern & Southern Hemisphere): VTIMEZONE DTSTARTs must strictly precede Jan 1, 2027.
+    const ny2027 = HC.buildVtimezone("America/New_York", 2027).join("\n");
+    assert.match(ny2027, /DTSTART:20260308T020000/);
+    assert.match(ny2027, /DTSTART:20261101T020000/);
+    const syd2027 = HC.buildVtimezone("Australia/Sydney", 2027).join("\n");
+    assert.match(syd2027, /BEGIN:STANDARD\nDTSTART:20260405T030000/);
+    assert.match(syd2027, /BEGIN:DAYLIGHT\nDTSTART:20261004T020000/);
+    assert.equal(HC.formatCompactWeek(HC.parseWeek(BEVERLY).days), "Mon–Fri 9:30 AM–6 PM · Sat 10 AM–5 PM · Sun Closed");
+});
+
+test("US holiday calculator (with observed dates) and ICS holiday EXDATE + Closed/Modified events", () => {
+    const h2026 = HC.usHolidaysForYear(2026, "us");
+    // 11 federal holidays + observed Friday July 3 (since July 4, 2026 is Saturday)
+    assert.ok(h2026.length >= 11);
+    assert.equal(HC.holidayOnDateKey("2026-07-03", "major")?.name, "Independence Day (Observed)");
+    assert.equal(HC.holidayOnDateKey("2027-07-05", "major")?.name, "Independence Day (Observed)");
+    assert.equal(HC.holidayOnDateKey("2026-12-25", "major")?.name, "Christmas Day");
+    assert.equal(HC.holidayOnDateKey("2026-11-26", "major")?.name, "Thanksgiving Day");
+    assert.equal(HC.holidayOnDateKey("2026-05-25", "major")?.name, "Memorial Day");
+    assert.equal(HC.holidayOnDateKey("2026-01-19", "major"), null);
+    assert.equal(HC.holidayOnDateKey("2026-01-19", "us")?.name, "Martin Luther King Jr. Day");
+
+    // International holiday presets: Canada, UK (with substitute days), EU
+    assert.equal(HC.holidayOnDateKey("2026-04-03", "ca")?.name, "Good Friday");
+    assert.equal(HC.holidayOnDateKey("2026-05-18", "ca")?.name, "Victoria Day");
+    assert.equal(HC.holidayOnDateKey("2026-07-01", "ca")?.name, "Canada Day");
+    assert.equal(HC.holidayOnDateKey("2026-10-12", "ca")?.name, "Thanksgiving");
+    assert.equal(HC.holidayOnDateKey("2026-04-06", "uk")?.name, "Easter Monday");
+    assert.equal(HC.holidayOnDateKey("2026-05-04", "uk")?.name, "Early May Bank Holiday");
+    assert.equal(HC.holidayOnDateKey("2026-12-28", "uk")?.name, "Boxing Day (Substitute)");
+    assert.equal(HC.holidayOnDateKey("2026-05-01", "eu")?.name, "Labour Day");
+    assert.equal(HC.holidayOnDateKey("2026-05-14", "eu")?.name, "Ascension Day");
+    assert.equal(HC.holidayOnDateKey("2026-05-25", "eu")?.name, "Whit Monday");
+
+    const icsMajor = HC.buildIcs({
+        name: "Beverly Bootstraps Thrift Shop",
+        address: "198 Rantoul St, Beverly, MA 01915",
+        days: HC.parseWeek(BEVERLY).days,
+        timeZone: "America/New_York",
+        key: "0x89e3:0x1",
+        now: NOW,
+        holidays: "major",
+    });
+    const unfolded = icsMajor.replace(/\r\n /g, "");
+    // Christmas Day 2026 is Friday -> excluded from Mon-Fri shift & given a Closed all-day Free notice.
+    assert.match(unfolded, /EXDATE;TZID=America\/New_York:20261225T093000\r\n/);
+    assert.match(unfolded, /EXDATE;TZID=America\/New_York:20270101T093000\r\n/);
+    assert.match(unfolded, /DTSTART;VALUE=DATE:20261225\r\nDTEND;VALUE=DATE:20261226\r\nSUMMARY:Beverly Bootstraps Thrift Shop — Closed \(Christmas Day\)\r\n/);
+    // Independence Day 2027 is Sunday (already closed) -> no redundant Closed event.
+    assert.doesNotMatch(unfolded, /DTSTART;VALUE=DATE:20270704/);
+    for (const line of icsMajor.split("\r\n")) {
+        assert.ok(Buffer.byteLength(line) <= 75, `line too long: ${line}`);
+    }
+
+    // OSM PH modified holiday hours emit EXDATE + timed Holiday Hours event.
+    const icsMod = HC.buildIcs({
+        name: "Corner Bakery",
+        address: "10 Main St",
+        days: HC.parseWeek(BEVERLY).days,
+        timeZone: "America/New_York",
+        key: "osm-node-1",
+        now: NOW,
+        publicHoliday: [{ start: 600, end: 840 }],
+    });
+    const unfoldedMod = icsMod.replace(/\r\n /g, "");
+    assert.match(unfoldedMod, /EXDATE;TZID=America\/New_York:20261225T093000\r\n/);
+    assert.match(unfoldedMod, /DTSTART;TZID=America\/New_York:20261225T100000\r\nDTEND;TZID=America\/New_York:20261225T140000\r\nSUMMARY:Corner Bakery — Holiday Hours \(Christmas Day\)\r\n/);
+
+    // Subscribing ON a holiday advances DTSTART to the next open non-holiday date so DTSTART never collides with EXDATE.
+    const onXmas = HC.buildIcs({
+        name: "Beverly Bootstraps Thrift Shop",
+        address: "198 Rantoul St, Beverly, MA 01915",
+        days: HC.parseWeek(BEVERLY).days,
+        timeZone: "America/New_York",
+        key: "0x89e3:0x1",
+        now: new Date("2026-12-25T15:00:00Z"),
+        holidays: "major",
+    }).replace(/\r\n /g, "");
+    assert.match(onXmas, /DTSTART;TZID=America\/New_York:20261228T093000\r\n/);
+    assert.doesNotMatch(onXmas, /EXDATE;TZID=America\/New_York:20261225T093000/);
+    assert.match(onXmas, /EXDATE;TZID=America\/New_York:20270101T093000\r\n/);
+    assert.match(onXmas, /DTSTART;VALUE=DATE:20261225\r\nDTEND;VALUE=DATE:20261226\r\nSUMMARY:Beverly Bootstraps Thrift Shop — Closed \(Christmas Day\)\r\n/);
+
+    // RFC 5545 §3.2.19: UTC uses trailing Z without TZID=UTC.
+    const utcIcs = HC.buildIcs({
+        name: "UTC Cafe",
+        days: HC.parseWeek(BEVERLY).days,
+        timeZone: "UTC",
+        now: NOW,
+        holidays: "major",
+    }).replace(/\r\n /g, "");
+    assert.doesNotMatch(utcIcs, /TZID=UTC/);
+    assert.match(utcIcs, /DTSTART:20261130T093000Z\r\n/);
+    assert.match(utcIcs, /EXDATE:20261225T093000Z\r\n/);
+});
+
+test("overnight ranges end on the next day", () => {
+    const days = new Array(7).fill([]);
+    days[5] = [{ start: 1080, end: 1560 }];
+    const ics = HC.buildIcs({ name: "Bar", days, timeZone: "America/New_York", now: NOW });
+    assert.match(ics, /DTSTART;TZID=America\/New_York:20261204T180000/);
+    assert.match(ics, /DTEND;TZID=America\/New_York:20261205T020000/);
+});
+
+test("converts Places API periods", () => {
+    const periods = [1, 2, 3, 4, 5].map((day) => ({
+        open: { day, hour: 9, minute: 30 }, close: { day, hour: 18, minute: 0 },
+    }));
+    periods.push({ open: { day: 6, hour: 22, minute: 0 }, close: { day: 0, hour: 2, minute: 0 } });
+    const days = HC.periodsToDays(periods);
+    assert.deepEqual(days[0], []);
+    assert.deepEqual(days[1], [{ start: 570, end: 1080 }]);
+    assert.deepEqual(days[6], [{ start: 1320, end: 1560 }]);
+    assert.deepEqual(HC.periodsToDays([{ open: { day: 0, hour: 0, minute: 0 } }])[3], [{ start: 0, end: 1440 }]);
+});
+
+test("time zone helpers, NFC clean, hasOpenHours, and RFC 5545 non-empty fallback VEVENT", () => {
+    assert.ok(HC.isValidTimeZone("America/New_York"));
+    assert.ok(!HC.isValidTimeZone("Not/AZone"));
+    assert.equal(HC.offsetToTimeZone(-300), "Etc/GMT+5");
+    assert.equal(HC.offsetToTimeZone(330), "UTC");
+    assert.equal(HC.clean("Atomic Cafe\u0301"), "Atomic Café");
+    assert.equal(HC.hasOpenHours(new Array(7).fill(undefined)), false);
+    assert.equal(HC.hasOpenHours(Array.from({ length: 7 }, () => [])), false);
+    assert.equal(HC.hasOpenHours(Array.from({ length: 7 }, () => []), [{ start: 600, end: 840 }]), true);
+    assert.equal(HC.hasOpenHours(HC.parseWeek(BEVERLY).days), true);
+
+    const closedIcs = HC.buildIcs({
+        name: "Closed Venue",
+        days: Array.from({ length: 7 }, () => []),
+        timeZone: "America/New_York",
+        now: NOW,
+    });
+    assert.equal((closedIcs.match(/BEGIN:VEVENT/g) || []).length, 1);
+    assert.match(closedIcs.replace(/\r\n /g, ""), /SUMMARY:Closed Venue — Hours Not Listed\r\n/);
+    assert.match(closedIcs, /TRANSP:TRANSPARENT/);
+});
+
+test("buildBundleIcs merges multiple places with deduplicated VTIMEZONEs and valid folding", () => {
+    const daysA = HC.parseWeek("Monday, 9 AM to 5 PM; Tuesday, 9 AM to 5 PM").days;
+    const daysB = HC.parseWeek("Wednesday, 8 AM to 4 PM").days;
+    const bundleIcs = HC.buildBundleIcs({
+        places: [
+            { name: "East Shop", address: "1 Main St", lat: 42.55, lng: -70.88, days: daysA, timeZone: "America/New_York", key: "here:east" },
+            { name: "East Cafe", address: "2 Main St", lat: 42.56, lng: -70.89, days: daysB, timeZone: "America/New_York", key: "here:east2" },
+            { name: "West Bakery", address: "3 Coast Hwy", lat: 34.05, lng: -118.24, days: daysB, timeZone: "America/Los_Angeles", key: "here:west" },
+        ],
+        feedUrl: "https://9-5.app/hours/bundle.ics?ids=here:east,here:east2,here:west",
+        now: NOW,
+        refresh: "PT12H",
+        holidays: "ca",
+    });
+    const unfolded = bundleIcs.replace(/\r\n /g, "");
+    assert.match(unfolded, /X-WR-CALNAME:9–5 — Saved Places \(3\)\r\n/);
+    assert.equal((unfolded.match(/BEGIN:VTIMEZONE/g) || []).length, 2); // NY deduplicated + LA
+    assert.match(unfolded, /SUMMARY:East Shop \(Open\)\r\n/);
+    assert.match(unfolded, /SUMMARY:East Cafe \(Open\)\r\n/);
+    assert.match(unfolded, /SUMMARY:West Bakery \(Open\)\r\n/);
+    assert.match(unfolded, /Canada statutory holidays/);
+    for (const line of bundleIcs.split("\r\n")) {
+        assert.ok(Buffer.byteLength(line) <= 75, `line too long: ${line}`);
+    }
+});
+
+test("canonical ID, bundle, URL helpers and UTF-8 line folding", () => {
+    assert.equal(HC.isValidFeedId("osm-node-123456"), true);
+    assert.equal(HC.isValidFeedId("here:pds:place:840drtd5-abc"), true);
+    assert.equal(HC.isValidFeedId("ChIJpYzGhB8U44kRyEwhZcWP73M"), true);
+    assert.equal(HC.isValidFeedId("bad/id"), false);
+    assert.equal(HC.sourceForPlaceId("osm-way-42"), "osm");
+    assert.equal(HC.sourceForPlaceId("here:pds:place:840drtd5-abc"), "here");
+    assert.equal(HC.sourceForPlaceId("ChIJpYzGhB8U44kRyEwhZcWP73M"), "google");
+    assert.equal(HC.sourceForPlaceId("short"), "");
+    assert.deepEqual(
+        HC.parseBundleIds("osm-node-1, bad/id, osm-node-1, here:pds:place:840drtd5-abc", 8),
+        ["osm-node-1", "here:pds:place:840drtd5-abc"],
+    );
+    assert.equal(HC.googleSearchUrl("Atomic Cafe", "Beverly, MA"), "https://www.google.com/maps/search/?api=1&query=Atomic%20Cafe%2C%20Beverly%2C%20MA");
+    assert.equal(HC.sitePlaceUrl("Atomic Cafe", "here:pds:place:12345678"), "https://9-5.app/?name=Atomic+Cafe&place=here%3Apds%3Aplace%3A12345678");
+
+    // Multi-byte UTF-8 and surrogate-pair emoji folding never exceeds 75 octets or splits characters
+    const days = HC.parseWeek("Monday, 9 AM to 5 PM").days;
+    const ics = HC.buildIcs({
+        name: "Café ☕️ 日本語 — Long Name ".repeat(4),
+        address: "123 Rue de l'Étoile, Montréal, QC — Suite 400",
+        days,
+        timeZone: "America/New_York",
+        now: NOW,
+    });
+    for (const line of ics.split("\r\n")) {
+        assert.ok(Buffer.byteLength(line, "utf8") <= 75, `line exceeded 75 bytes: ${line}`);
+        assert.ok(!/[\uD800-\uDFFF]/.test(line.replace(/[\uD800-\uDBFF][\uDC00-\uDFFF]/g, "")), `split surrogate pair: ${line}`);
+    }
+});
+
+test("extension, public, and cloudflare copies of hourscal.js match functions copy", () => {
+    const a = fs.readFileSync(path.join(__dirname, "../hourscal.js"), "utf8");
+    const b = fs.readFileSync(path.join(__dirname, "../../extension/src/hourscal.js"), "utf8");
+    const c = fs.readFileSync(path.join(__dirname, "../../cloudflare/hourscal.js"), "utf8");
+    const d = fs.readFileSync(path.join(__dirname, "../../public/hourscal.js"), "utf8");
+    assert.equal(b, a, "run `npm run sync` from the repo root");
+    assert.equal(c, a, "run `npm run sync` from the repo root");
+    assert.equal(d, a, "run `npm run sync` from the repo root");
+});
