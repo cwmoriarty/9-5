@@ -60,8 +60,20 @@ test("place-local time (IANA DST + offset) and open status", () => {
     // With utcOffsetMinutes = null, IANA timeZone accurately resolves 8:00 AM PDT (UTC-7) in July
     const laSummer = placeNow(null, new Date("2026-07-01T15:00:00Z"), "America/Los_Angeles");
     assert.deepEqual(laSummer, { date: { y: 2026, m: 6, d: 1 }, minutes: 480, weekday: 3 });
-    assert.deepEqual(openStatus(BEVERLY, 1, 600), { open: true, closes: 1080 });
-    assert.deepEqual(openStatus(BEVERLY, 0, 600), { open: false, known: true });
+    assert.deepEqual(openStatus(BEVERLY, 1, 600), { open: true, closes: 1080, carry: false });
+    assert.deepEqual(openStatus(BEVERLY, 0, 600), {
+        open: false,
+        known: true,
+        nextOpen: { weekday: 1, start: 570, isToday: false, isTomorrow: true },
+    });
+    // Overnight carry-over status at Saturday 1 AM for Friday 6 PM–2 AM bar
+    const bar = Array.from({ length: 7 }, () => []);
+    bar[5] = [{ start: 18 * 60, end: 26 * 60 }];
+    assert.deepEqual(openStatus(bar, 6, 60), { open: true, closes: 1560, carry: true });
+    // layoutDay clamps bottomPct <= 100 for late-night slots (23:30–24:00)
+    const lateWin = { startHour: 0, endHour: 24, step: 4 };
+    const lateLayout = layoutDay({ blocks: [{ start: 23 * 60 + 30, end: 1440 }], samples: [], win: lateWin });
+    assert.ok(lateLayout.open[0].bottomPct <= 100);
     assert.equal(addDays(now.date, 2).key, "2026-12-02");
     // Extra modified holiday hours widen the visible window
     const holWin = timeWindow(BEVERLY, [{ start: 6 * 60, end: 22 * 60 }]);
@@ -72,6 +84,7 @@ test("place-local time (IANA DST + offset) and open status", () => {
 test("time zone guess for downloads", () => {
     assert.equal(guessTimeZone(-300, "America/New_York", -300), "America/New_York");
     assert.equal(guessTimeZone(-480, "America/New_York", -300), "Etc/GMT+8");
+    assert.equal(guessTimeZone(330, "America/New_York", -300), "Asia/Kolkata");
     assert.equal(guessTimeZone(null, "America/New_York", -300), "America/New_York");
 });
 

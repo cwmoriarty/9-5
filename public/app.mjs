@@ -2,12 +2,15 @@ import {
     WEEKDAY_SHORT, WEEKDAY_LONG, SAMPLE_TEMPLATES,
     allDayLabel, timeWindow, gutterLabels, layoutDay,
     placeNow, addDays, openStatus, rangeLabel, longTime, shortTime, guessTimeZone,
-} from "./preview.mjs?v=10";
+} from "./preview.mjs?v=12";
 
 const HC = globalThis.HoursCal;
 const { parseOsmOpeningHoursFull: parseOsmHours, formatOsmAddress, googleSearchUrl } = HC;
+const DEFAULT_BACKEND_URL = ["9-5.app", "www.9-5.app", "hours-calendar-516220.web.app"].includes(location.hostname)
+    ? location.origin
+    : (location.hostname === "127.0.0.1" || location.hostname === "localhost" ? "" : "https://9-5.app");
 const CONFIG = {
-    backendUrl: "",
+    backendUrl: DEFAULT_BACKEND_URL,
     center: { lat: 42.55035, lng: -70.87764 },
     ...(globalThis.HoursCalConfig || {}),
 };
@@ -16,13 +19,24 @@ const STORAGE_KEY = "hours_prefs_v1";
 const PLACE_CACHE_KEY = "hours_place_cache_v2";
 const VISIBLE_DAYS = 7;
 const MAX_OFFSET = 21; // 4 weeks total (current + 3 ahead)
-const PLACE_ID_RE = /^[A-Za-z0-9:_-]{8,300}$/;
-// Fastest reliable Overpass mirror first, with automatic fallback.
+const PLACE_ID_RE = HC.isValidFeedId;
+// Sequential Overpass fallback (private.coffee first, overpass-api.de second) to respect fair-use limits.
 const OVERPASS_ENDPOINTS = [
-    "https://overpass.kumi.systems/api/interpreter",
+    "https://overpass.private.coffee/api/interpreter",
     "https://overpass-api.de/api/interpreter",
 ];
 const POI_TAG_FILTER = '[~"^(shop|amenity|tourism|leisure|craft|office|healthcare)$"~"."]["amenity"!~"^(parking|parking_space|bench|waste_basket|bicycle_parking|shelter|toilets|post_box|fountain|recycling|drinking_water|vending_machine)$"]';
+
+function detectPlatform() {
+    const ua = navigator.userAgent || "";
+    if (/Android/i.test(ua)) return { id: "android", isMobile: true };
+    if (/iPhone|iPad|iPod/i.test(ua) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1)) {
+        return { id: "apple", isMobile: true };
+    }
+    if (/Macintosh|Mac OS X/i.test(ua)) return { id: "apple", isMobile: false };
+    return { id: "windows", isMobile: /Mobile/i.test(ua) };
+}
+const PLATFORM = detectPlatform();
 
 const SAMPLE_PLACE = {
     placeId: "here:pds:place:840drtd5-ba5b17f56d874dcaa5df9bbce1cbe990",
@@ -37,9 +51,10 @@ const SAMPLE_PLACE = {
         "Wednesday, 7 AM to 6 PM; Thursday, 7 AM to 6 PM; Friday, 7 AM to 6 PM; Saturday, 8 AM to 6 PM").days,
 };
 
-const state = { place: SAMPLE_PLACE, dayOffset: 0, showSample: false, holidays: "", bundle: [], preserveBundleUrl: false };
+const state = { place: SAMPLE_PLACE, dayOffset: 0, showSample: false, holidays: "", bundle: [], bundleName: "", preserveBundleUrl: false };
 const MAX_BUNDLE = 8;
 const $ = (id) => document.getElementById(id);
+let isPendingLookup = false;
 
 function validCenter(c) {
     return c && Number.isFinite(c.lat) && Number.isFinite(c.lng) && Math.abs(c.lat) <= 90 && Math.abs(c.lng) <= 180
@@ -135,29 +150,46 @@ function el(tag, className, text) {
 
 function activeHolidayRule(place = state.place) {
     const hasOsmPh = Array.isArray(place.publicHoliday);
-    if (HC.isHolidayMode(state.holidays)) {
-        return { mode: state.holidays, ranges: [], source: "user" };
+    if (state.holidays === "none") {
+        return { mode: "", ranges: [], source: "none" };
     }
-    if (hasOsmPh) {
-        return { mode: "us", ranges: place.publicHoliday, source: "osm" };
+    const inferred = HC.inferHolidayMode(place.timeZone, place.address);
+    const keepOsmRanges = hasOsmPh && place.publicHoliday.length > 0 ? place.publicHoliday : [];
+    if (HC.isHolidayMode(state.holidays)) {
+        return { mode: state.holidays, ranges: keepOsmRanges, source: "user" };
+    }
+    if (hasOsmPh && inferred) {
+        return { mode: inferred, ranges: place.publicHoliday, source: "osm" };
     }
     return { mode: "", ranges: [], source: "none" };
 }
 
+function nextHolidayLabel(mode, place = state.place) {
+    if (!mode) return "";
+    const now = placeNow(place.utcOffsetMinutes, new Date(), place.timeZone);
+    const next = HC.upcomingHolidays({ y: now.date.y, m: now.date.m + 1, d: now.date.d }, 370, mode)[0];
+    if (!next) return "";
+    const dt = new Date(Date.UTC(next.y, next.m - 1, next.d));
+    const dateStr = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", timeZone: "UTC" }).format(dt);
+    return `Next: ${shortHolidayName(next.name)} (${dateStr})`;
+}
+
 function holidayPolicySummary(place = state.place) {
     const rule = activeHolidayRule(place);
+    const nextStr = rule.mode ? nextHolidayLabel(rule.mode, place) : "";
+    const suffix = nextStr ? ` · ${nextStr}` : "";
     if (rule.mode && rule.ranges.length > 0) {
-        return `Holiday hours (${HC.formatDay(rule.ranges)}) on public holidays`;
+        return `Holiday hours (${HC.formatDay(rule.ranges)}) on public holidays${suffix}`;
     }
-    if (rule.mode === "major") return "Skips 6 major US holidays (+ observed)";
+    if (rule.mode === "major") return `Excludes 6 major US holidays${suffix}`;
     if (rule.mode === "us") {
         return rule.source === "osm"
-            ? "Skips US federal holidays (from OpenStreetMap)"
-            : "Skips 11 US federal holidays (+ observed)";
+            ? `Uses OpenStreetMap US holiday rules${suffix}`
+            : `Excludes 11 US federal holidays${suffix}`;
     }
-    if (rule.mode === "ca") return "Skips Canada statutory holidays";
-    if (rule.mode === "uk") return "Skips UK bank holidays (+ substitute days)";
-    if (rule.mode === "eu") return "Skips major EU public holidays";
+    if (rule.mode === "ca") return `Excludes Canada statutory holidays${suffix}`;
+    if (rule.mode === "uk") return `Excludes UK bank holidays${suffix}`;
+    if (rule.mode === "eu") return `Excludes EU public holidays${suffix}`;
     return "Regular weekly hours — check holiday hours before going";
 }
 
@@ -226,7 +258,7 @@ function renderHoursRows(container, days, { rowClass, todayWeekday = -1 }) {
         const ranges = days[d];
         const dd = el("dd", null, allDayLabel(ranges).replace("Hours not listed", "—"));
         if (Array.isArray(ranges) && ranges.length === 0) dd.dataset.closed = "";
-        if (Array.isArray(ranges) && ranges.length && !(ranges[0].start === 0 && ranges[0].end >= 1440)) {
+        if (Array.isArray(ranges) && ranges.length && !(ranges.length === 1 && ranges[0].start === 0 && ranges[0].end === 1440)) {
             dd.textContent = ranges.map((r) => `${longTime(r.start)} – ${longTime(r.end)}`).join(", ");
         }
         row.append(el("dt", null, WEEKDAY_LONG[d]), dd);
@@ -265,9 +297,11 @@ function renderCalendar() {
     const allDayFrag = document.createDocumentFragment();
     headerFrag.append(el("div", "cal-gutter-col"));
     allDayFrag.append(el("div", "allday-gutter", "all-day"));
+    const inferredNoticeMode = HC.inferHolidayMode(place.timeZone, place.address);
+    const noticeMode = inferredNoticeMode === "us" ? "major" : inferredNoticeMode;
     const dayHolidays = dates.map((d) => {
         const applied = holRule.mode ? HC.holidayOnDateKey(d.key, holRule.mode) : null;
-        const notice = !applied ? HC.holidayOnDateKey(d.key, "major") : null;
+        const notice = !applied && noticeMode ? HC.holidayOnDateKey(d.key, noticeMode) : null;
         return { applied, notice };
     });
 
@@ -316,6 +350,8 @@ function renderCalendar() {
     const gridFrag = document.createDocumentFragment();
     dates.forEach((d, idx) => {
         const col = el("div", "cal-day-col");
+        col.setAttribute("role", "group");
+        col.setAttribute("aria-label", inspectorDateFmt.format(new Date(Date.UTC(d.y, d.m, d.d))));
         const lines = el("div", "grid-lines");
         lines.setAttribute("aria-hidden", "true");
         labels.forEach((_, i) => {
@@ -338,6 +374,7 @@ function renderCalendar() {
         const normallyOpen = Array.isArray(normalRanges) && normalRanges.length > 0;
         const prevDate = addDays(d, -1);
         const prevApplied = holRule.mode ? HC.holidayOnDateKey(prevDate.key, holRule.mode) : null;
+        const prevNotice = !prevApplied && noticeMode ? HC.holidayOnDateKey(prevDate.key, noticeMode) : null;
         const prevRanges = prevApplied ? holRule.ranges : (place.days[(d.weekday + 6) % 7] || []);
         const blocks = [];
         for (const r of prevRanges) {
@@ -351,6 +388,7 @@ function renderCalendar() {
                     carry: true,
                     blockKind: isPrevHol ? "holiday" : "open",
                     blockHoliday: isPrevHol ? prevApplied : null,
+                    blockNotice: prevNotice,
                 });
             }
         }
@@ -445,18 +483,28 @@ function renderCalendar() {
                 btn.style.left = "0";
                 btn.style.right = "0";
             }
-            const timeText = o.rangeStart === 0 && o.rangeEnd >= 1440
+            const timeText = o.rangeStart === 0 && o.rangeEnd === 1440
                 ? "24h"
                 : `${shortTime(o.rangeStart)}–${shortTime(o.rangeEnd)}`;
             const summaryTitle = kind === "holiday"
                 ? `${place.name} — Holiday Hours (${o.blockHoliday.name})`
                 : `${place.name} (Open)`;
-            btn.title = `${summaryTitle} · ${rangeLabel(o.rangeStart, o.rangeEnd)} — Shown as Free`;
-            btn.append(
-                el("span", "event-open-text", place.name),
-                el("span", "event-time", kind === "holiday" ? `${timeText} · Holiday` : timeText),
-            );
-            btn.addEventListener("click", () => openInspector(d, { ...o, holidayModified: o.blockHoliday, holidayNotice: notice }));
+            const blockDate = o.carry ? prevDate : d;
+            const dayText = inspectorDateFmt.format(new Date(Date.UTC(blockDate.y, blockDate.m, blockDate.d)));
+            const fullRange = rangeLabel(o.rangeStart, o.rangeEnd);
+            btn.title = `${summaryTitle} · ${fullRange} — Shown as Free`;
+            const srExtra = el("span", "visually-hidden", ` — ${dayText}, ${fullRange}, Free. Show details.`);
+            if (o.heightPct < 14) {
+                btn.append(el("span", "event-open-text", `${place.name} ${timeText}`), srExtra);
+            } else {
+                btn.append(
+                    el("span", "event-open-text", place.name),
+                    el("span", "event-time", kind === "holiday" ? `${timeText} · Holiday` : timeText),
+                    srExtra,
+                );
+            }
+            const blockNotice = o.carry ? o.blockNotice : notice;
+            btn.addEventListener("click", () => openInspector(d, { ...o, holidayModified: o.blockHoliday, holidayNotice: blockNotice }));
             layer.append(btn);
         }
     });
@@ -500,25 +548,56 @@ function renderStatus(now) {
         s.dataset.open = "false";
         sub.append(s);
     } else if (status.open) {
-        const label = todayHol && holRule.ranges.length > 0 ? "Open now (holiday hours)" : "Open now";
+        const holActive = status.carry ? Boolean(yestHol && holRule.ranges.length > 0) : Boolean(todayHol && holRule.ranges.length > 0);
+        const label = holActive ? "Open now (holiday hours)" : "Open now";
         const s = el("span", null, label);
         s.dataset.open = "true";
         sub.append(s, status.closes == null ? "" : ` · closes ${longTime(status.closes)}`);
     } else if (todayHol && normallyOpenToday && holRule.ranges.length === 0) {
-        const s = el("span", null, `Closed today (${todayHol.name})`);
+        const s = el("span", null, `Holiday (${todayHol.name}) · check hours`);
         s.dataset.open = "false";
         sub.append(s);
     } else if (status.known) {
         const s = el("span", null, "Closed now");
         s.dataset.open = "false";
-        sub.append(s);
+        let nextStr = "";
+        if (status.nextOpen) {
+            const { weekday, start, isToday } = status.nextOpen;
+            nextStr = isToday ? ` · opens ${longTime(start)}` : ` · opens ${WEEKDAY_SHORT[weekday]} ${longTime(start)}`;
+        }
+        sub.append(s, nextStr);
     } else {
         sub.append("No opening hours listed");
     }
     if (place.address) sub.append(` · ${place.address}`);
 
-    // Weekly table, Monday first.
+    // Show place-local time & zone when viewing a place in a different time zone than the user's browser.
+    const tzPill = $("placeLocalTime");
+    const browserZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    const placeZone = HC.isValidTimeZone(place.timeZone) ? place.timeZone : "";
+    if (placeZone && placeZone !== browserZone) {
+        try {
+            const parts = new Intl.DateTimeFormat(undefined, {
+                timeZone: placeZone,
+                hour: "numeric",
+                minute: "2-digit",
+                timeZoneName: "short",
+            }).format(new Date());
+            tzPill.textContent = `Local time: ${parts} (${placeZone.replace(/_/g, " ")})`;
+            tzPill.hidden = false;
+        } catch {
+            tzPill.hidden = true;
+        }
+    } else {
+        tzPill.hidden = true;
+    }
+
+    // Weekly table (Monday first) + mobile compact summary.
     renderHoursRows($("weekHours"), place.days, { rowClass: "week-hours-row", todayWeekday: now.weekday });
+    const compactEl = $("weekHoursCompact");
+    if (compactEl) {
+        compactEl.textContent = HC.formatCompactWeek(place.days) || "Hours not listed";
+    }
 }
 
 let lastInspectorTrigger = null;
@@ -530,8 +609,8 @@ function openInspector(date, block) {
     const dateText = inspectorDateFmt.format(new Date(Date.UTC(displayDate.y, displayDate.m, displayDate.d)));
 
     if (block.holidayClosed) {
-        $("inspectorTitle").textContent = `${place.name} — Closed (${block.holidayClosed.name})`;
-        $("inspectorTime").textContent = `${dateText} · All day · Holiday closure`;
+        $("inspectorTitle").textContent = `${place.name} — Holiday (${block.holidayClosed.name})`;
+        $("inspectorTime").textContent = `${dateText} · All day · Excluded for holiday (check hours)`;
     } else if (block.holidayModified) {
         $("inspectorTitle").textContent = `${place.name} — Holiday Hours (${block.holidayModified.name})`;
         $("inspectorTime").textContent = `${dateText} · ${rangeLabel(block.rangeStart, block.rangeEnd)}`;
@@ -552,47 +631,182 @@ function openInspector(date, block) {
     renderHoursRows($("inspectorDesc"), place.days, { rowClass: "inspector-hours-row" });
     $("inspectorHoliday").textContent = holidayPolicySummary(place);
     const inspector = $("eventInspector");
-    if (typeof inspector.showPopover === "function") inspector.showPopover();
-    else inspector.classList.add("is-open");
+    if (typeof inspector.showModal === "function") {
+        if (!inspector.open) inspector.showModal();
+    } else {
+        inspector.setAttribute("open", "");
+    }
     $("inspectorClose").focus({ preventScroll: true });
 }
 
-function restoreInspectorFocus() {
+function closeModalDialog(dialog, restoreTrigger = null) {
+    if (typeof dialog.close === "function" && dialog.open) dialog.close();
+    else dialog.removeAttribute("open");
+    if (restoreTrigger && restoreTrigger.isConnected) restoreTrigger.focus({ preventScroll: true });
+}
+
+function wireBackdropClose(dialog) {
+    // Fallback for browsers without native `closedby="any"` support.
+    dialog.addEventListener("click", (e) => {
+        if (e.target === dialog) closeModalDialog(dialog);
+    });
+}
+
+$("eventInspector").addEventListener("close", () => {
     if (lastInspectorTrigger && lastInspectorTrigger.isConnected) {
         lastInspectorTrigger.focus({ preventScroll: true });
     }
     lastInspectorTrigger = null;
+});
+wireBackdropClose($("eventInspector"));
+$("inspectorClose").addEventListener("click", () => closeModalDialog($("eventInspector")));
+
+// ---------- Inline Manual / Edit Hours Modal ----------
+
+let lastEditorTrigger = null;
+const edTzList = $("edPlaceTzList");
+if (edTzList && typeof Intl.supportedValuesOf === "function") {
+    const frag = document.createDocumentFragment();
+    for (const z of Intl.supportedValuesOf("timeZone")) {
+        const opt = document.createElement("option");
+        opt.value = z;
+        frag.append(opt);
+    }
+    edTzList.append(frag);
 }
 
-$("eventInspector").addEventListener("toggle", (e) => {
-    if (e.newState === "closed") restoreInspectorFocus();
-});
+function daysToEditableText(days) {
+    if (!Array.isArray(days) || !days.some((d) => Array.isArray(d))) return "";
+    return [1, 2, 3, 4, 5, 6, 0]
+        .map((d) => `${HC.DAY_NAMES[d]}, ${HC.formatDay(days[d])}`)
+        .join("\n");
+}
 
-$("inspectorClose").addEventListener("click", () => {
-    const inspector = $("eventInspector");
-    if (typeof inspector.hidePopover === "function" && inspector.matches(":popover-open")) inspector.hidePopover();
-    else {
-        inspector.classList.remove("is-open");
-        restoreInspectorFocus();
+function openHoursEditor() {
+    const { place } = state;
+    lastEditorTrigger = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    $("edPlaceName").value = place.name || "";
+    $("edPlaceAddr").value = place.address || "";
+    $("edPlaceHours").value = place.customHoursText || daysToEditableText(place.days) || "Monday, 9 AM to 5 PM\nTuesday, 9 AM to 5 PM\nWednesday, 9 AM to 5 PM\nThursday, 9 AM to 5 PM\nFriday, 9 AM to 5 PM\nSaturday, Closed\nSunday, Closed";
+    const browserZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    $("edPlaceTz").value = HC.isValidTimeZone(place.timeZone) ? place.timeZone : browserZone;
+    $("edError").hidden = true;
+    $("edError").textContent = "";
+    const dlg = $("hoursEditor");
+    if (typeof dlg.showModal === "function") {
+        if (!dlg.open) dlg.showModal();
+    } else {
+        dlg.setAttribute("open", "");
     }
+    $("edPlaceHours").focus();
+}
+
+wireBackdropClose($("hoursEditor"));
+$("hoursEditor").addEventListener("close", () => {
+    if (lastEditorTrigger && lastEditorTrigger.isConnected) lastEditorTrigger.focus({ preventScroll: true });
+    lastEditorTrigger = null;
+});
+$("hoursEditorClose").addEventListener("click", () => closeModalDialog($("hoursEditor")));
+$("hoursEditorCancel").addEventListener("click", () => closeModalDialog($("hoursEditor")));
+$("editHoursBtn").addEventListener("click", openHoursEditor);
+
+$("hoursEditorForm").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const errEl = $("edError");
+    const name = HC.clean($("edPlaceName").value).slice(0, 140);
+    const address = HC.clean($("edPlaceAddr").value).slice(0, 200);
+    const rawHours = $("edPlaceHours").value.trim();
+    const tz = $("edPlaceTz").value.trim();
+    if (!name) {
+        errEl.textContent = "Enter a place name.";
+        errEl.hidden = false;
+        return;
+    }
+    if (!HC.isValidTimeZone(tz)) {
+        errEl.textContent = `Unknown time zone "${tz}".`;
+        errEl.hidden = false;
+        return;
+    }
+    const osmParsed = parseOsmHours(rawHours);
+    const weekParsed = osmParsed ? null : HC.parseWeek(rawHours);
+    const days = osmParsed?.days || (weekParsed?.found ? weekParsed.days : null);
+    if (!days || !HC.hasOpenHours(days, osmParsed?.publicHoliday)) {
+        errEl.textContent = "Could not parse hours. Use lines like \"Monday, 9 AM to 5 PM\" or OSM format \"Mo-Fr 09:00-17:00\".";
+        errEl.hidden = false;
+        return;
+    }
+    // Normalize into compact OSM/week text for stateless /hours/custom.ics subscription URLs.
+    const compactFeedSpec = osmParsed
+        ? rawHours.replace(/\s+/g, " ").trim().slice(0, 380)
+        : [1, 2, 3, 4, 5, 6, 0].map((d) => `${HC.DAY_NAMES[d]}, ${HC.formatDay(days[d])}`).join("; ").slice(0, 380);
+    setPlace({
+        ...state.place,
+        placeId: "",
+        customHoursText: rawHours,
+        customFeedSpec: compactFeedSpec,
+        name,
+        address,
+        timeZone: tz,
+        utcOffsetMinutes: null,
+        businessStatus: "OPERATIONAL",
+        url: googleSearchUrl(name, address),
+        days,
+        ...(Array.isArray(osmParsed?.publicHoliday) ? { publicHoliday: osmParsed.publicHoliday } : { publicHoliday: undefined }),
+    });
+    closeModalDialog($("hoursEditor"));
+    setActionNote("Updated hours — ready to subscribe or download.");
 });
 
-// ---------- Calendar links ----------
+// ---------- Calendar links & platform-aware flows ----------
+
+function setActionNote(text, { actionLabel, onAction } = {}) {
+    const note = $("actionNote");
+    note.replaceChildren();
+    if (text) note.append(text);
+    if (actionLabel && onAction) {
+        const btn = el("button", "action-note-btn", actionLabel);
+        btn.type = "button";
+        btn.addEventListener("click", onAction);
+        note.append(btn);
+    }
+}
+
+function isGoogleSourced(place = state.place) {
+    return HC.sourceForPlaceId(place?.placeId) === "google";
+}
 
 function feedUrls() {
     const base = HC.sanitizeHttpsUrl(CONFIG.backendUrl).replace(/\/+$/, "");
-    if (!base || !PLACE_ID_RE.test(state.place.placeId || "")) return null;
+    if (!base) return null;
+    const { place } = state;
+    // Stateless custom hours feed when user manually entered/edited hours.
+    if (place.customFeedSpec) {
+        const qs = new URLSearchParams({
+            name: place.name,
+            h: place.customFeedSpec,
+            tz: HC.isValidTimeZone(place.timeZone) ? place.timeZone : Intl.DateTimeFormat().resolvedOptions().timeZone,
+        });
+        if (place.address) qs.set("addr", place.address);
+        if (state.holidays === "none" || HC.isHolidayMode(state.holidays)) qs.set("holidays", state.holidays);
+        const https = `${base}/hours/custom.ics?${qs.toString()}`;
+        return { https, webcal: https.replace(/^https:/, "webcal:") };
+    }
+    // Google-sourced places use one-time .ics download only (ToS §3.2.3(b) & free-tier sustainability).
+    if (!PLACE_ID_RE(place.placeId || "") || isGoogleSourced(place)) return null;
     const qs = new URLSearchParams();
-    // OSM records carry no time zone, so tell the feed which zone to use.
-    if (state.place.placeId.startsWith("osm-")) {
+    if (place.placeId.startsWith("osm-") && !HC.isValidTimeZone(place.timeZone)) {
         qs.set("tz", Intl.DateTimeFormat().resolvedOptions().timeZone);
     }
-    if (HC.isHolidayMode(state.holidays)) {
+    if (state.holidays === "none" || HC.isHolidayMode(state.holidays)) {
         qs.set("holidays", state.holidays);
     }
     const query = qs.toString();
-    const https = `${base}/hours/${encodeURIComponent(state.place.placeId)}.ics${query ? `?${query}` : ""}`;
+    const https = `${base}/hours/${encodeURIComponent(place.placeId)}.ics${query ? `?${query}` : ""}`;
     return { https, webcal: https.replace(/^https:/, "webcal:") };
+}
+
+function outlookSubscribeUrl(httpsFeedUrl, calTitle) {
+    return `https://outlook.live.com/calendar/0/addfromweb?url=${encodeURIComponent(httpsFeedUrl)}&name=${encodeURIComponent(calTitle)}`;
 }
 
 function buildIcsText() {
@@ -642,24 +856,35 @@ function syncLinks() {
     const feed = canAdd ? feedUrls() : null;
     const apple = $("appleCalBtn");
     const google = $("googleCalBtn");
+    const outlook = $("outlookCalBtn");
     const dl = $("downloadIcsLink");
 
-    for (const ctrl of [apple, google, dl]) {
+    // Show "Ignore OSM holidays" only when the active place carries an OpenStreetMap PH rule.
+    const noneOpt = $("optHolidaysNone");
+    if (noneOpt) {
+        noneOpt.hidden = !Array.isArray(place.publicHoliday);
+        if (noneOpt.hidden && state.holidays === "none") {
+            state.holidays = "";
+            $("optHolidays").value = "";
+        }
+    }
+
+    for (const ctrl of [apple, google, outlook, dl]) {
         if (canAdd) ctrl.removeAttribute("aria-disabled");
         else ctrl.setAttribute("aria-disabled", "true");
     }
 
     if (!canAdd) {
-        apple.href = "#";
-        apple.removeAttribute("download");
-        google.href = "#";
-        dl.href = "#";
-        dl.removeAttribute("download");
+        for (const ctrl of [apple, google, outlook, dl]) {
+            ctrl.href = "#";
+            ctrl.removeAttribute("download");
+        }
         $("webCal").value = "";
     } else if (feed) {
         apple.href = feed.webcal;
         apple.removeAttribute("download");
         google.href = `https://calendar.google.com/calendar/r?cid=${encodeURIComponent(feed.webcal)}`;
+        outlook.href = outlookSubscribeUrl(feed.https, `${place.name} — Hours`);
         $("webCal").value = feed.https;
         dl.href = feed.https;
         dl.download = filename;
@@ -667,54 +892,63 @@ function syncLinks() {
         apple.href = "#download-ics";
         apple.removeAttribute("download");
         google.href = GOOGLE_IMPORT_URL;
+        outlook.href = "#download-ics";
         $("webCal").value = "";
         dl.href = "#download-ics";
         dl.download = filename;
     }
     $("showUrlAction").hidden = !feed;
-    $("clockToggle").hidden = !feed;
-    if (!feed) {
-        $("urlBoxContainer").hidden = true;
-        $("clockToggle").setAttribute("aria-expanded", "false");
-    }
+    if (!feed) $("urlBoxContainer").hidden = true;
+    $("editHoursBtn").textContent = canAdd ? "Edit hours" : "Enter hours";
 
     const mapsLink = $("mapsLink");
     mapsLink.href = HC.sanitizeHttpsUrl(place.url) || googleSearchUrl(place.name, place.address);
-    mapsLink.textContent = "Open in Google Maps";
+    mapsLink.textContent = "Google Maps";
     $("feedHint").textContent = !canAdd
         ? (place.businessStatus === "CLOSED_PERMANENTLY"
             ? "Permanently closed — no opening hours to add"
             : place.businessStatus === "CLOSED_TEMPORARILY"
                 ? "Temporarily closed — no opening hours to add"
-                : "No opening hours listed yet")
-        : `Added as Free weekly events with address · ${holidayPolicySummary(place)}`;
+                : "No opening hours listed yet — tap Enter hours to add them yourself")
+        : (isGoogleSourced(place)
+            ? `One-time .ics download · ${holidayPolicySummary(place)}`
+            : `Added as Free weekly events with address · ${holidayPolicySummary(place)}`);
+
     const bundleBtn = $("bundleAddBtn");
     if (bundleBtn) {
-        const inBundle = Boolean(place.placeId && state.bundle.some((b) => b.placeId === place.placeId));
-        bundleBtn.textContent = inBundle ? "In bundle" : "Add to bundle";
+        const canBundle = Boolean(place.placeId && PLACE_ID_RE(place.placeId) && !isGoogleSourced(place));
+        const inBundle = Boolean(canBundle && state.bundle.some((b) => b.placeId === place.placeId));
+        bundleBtn.textContent = inBundle ? "Remove from bundle" : "Add to bundle";
         bundleBtn.setAttribute("aria-pressed", String(inBundle));
+        bundleBtn.hidden = !canBundle && !inBundle;
     }
     renderBundleBar();
-    $("actionNote").textContent = "";
+    setActionNote("");
 }
 
 // ---------- Multi-place bundle ----------
 
 function bundleFeedUrls() {
     const base = HC.sanitizeHttpsUrl(CONFIG.backendUrl).replace(/\/+$/, "");
-    const ids = state.bundle.map((b) => b.placeId).filter((id) => PLACE_ID_RE.test(id || ""));
+    const ids = state.bundle.map((b) => b.placeId).filter((id) => PLACE_ID_RE(id || "") && HC.sourceForPlaceId(id) !== "google");
     if (!base || ids.length === 0) return null;
     const qs = new URLSearchParams({ ids: ids.join(",") });
     if (ids.some((id) => id.startsWith("osm-"))) {
         qs.set("tz", Intl.DateTimeFormat().resolvedOptions().timeZone);
     }
-    if (HC.isHolidayMode(state.holidays)) qs.set("holidays", state.holidays);
+    if (state.holidays === "none" || HC.isHolidayMode(state.holidays)) qs.set("holidays", state.holidays);
+    const bName = HC.clean(state.bundleName).slice(0, 80);
+    if (bName) qs.set("name", bName);
     const https = `${base}/hours/bundle.ics?${qs.toString()}`;
-    return { https, webcal: https.replace(/^https:/, "webcal:"), ids };
+    return { https, webcal: https.replace(/^https:/, "webcal:"), ids, name: bName };
 }
 
 function saveBundle() {
-    savePrefs({ bundle: state.bundle.slice(0, MAX_BUNDLE) });
+    const safeBundle = state.bundle
+        .filter((b) => b && PLACE_ID_RE(b.placeId || "") && HC.sourceForPlaceId(b.placeId) !== "google")
+        .slice(0, MAX_BUNDLE)
+        .map((b) => ({ placeId: b.placeId, name: b.name === "Loading…" ? "" : b.name }));
+    savePrefs({ bundle: safeBundle, bundleName: HC.clean(state.bundleName).slice(0, 80) });
 }
 
 function renderBundleBar() {
@@ -726,19 +960,27 @@ function renderBundleBar() {
     }
     bar.hidden = false;
     $("bundleTitle").textContent = `Bundle (${state.bundle.length})`;
+    const nameInput = $("bundleNameInput");
+    if (nameInput && document.activeElement !== nameInput) {
+        nameInput.value = state.bundleName || "";
+    }
     const list = $("bundleList");
     list.replaceChildren();
     for (const item of state.bundle) {
+        const isCurrent = item.placeId === state.place?.placeId;
         const li = el("li", "bundle-chip");
-        const pick = el("button", "bundle-chip-name", item.name || item.placeId);
+        if (isCurrent) li.dataset.active = "true";
+        const label = item.name || item.placeId.slice(0, 18);
+        const pick = el("button", "bundle-chip-name", label);
         pick.type = "button";
-        pick.title = `View ${item.name || "place"}`;
+        pick.title = `View ${label}`;
+        if (isCurrent) pick.setAttribute("aria-current", "true");
         pick.addEventListener("click", () => {
-            selectCandidate({ placeId: item.placeId, name: item.name }, { pan: true });
+            selectCandidate({ placeId: item.placeId, name: item.name || "place" }, { pan: true });
         });
         const rm = el("button", "bundle-chip-remove", "×");
         rm.type = "button";
-        rm.setAttribute("aria-label", `Remove ${item.name || "place"} from bundle`);
+        rm.setAttribute("aria-label", `Remove ${label} from bundle`);
         rm.addEventListener("click", () => {
             state.bundle = state.bundle.filter((b) => b.placeId !== item.placeId);
             saveBundle();
@@ -750,67 +992,134 @@ function renderBundleBar() {
     const urls = bundleFeedUrls();
     const apple = $("bundleAppleBtn");
     const google = $("bundleGoogleBtn");
+    const outlook = $("bundleOutlookBtn");
     if (urls) {
         apple.href = urls.webcal;
         google.href = `https://calendar.google.com/calendar/r?cid=${encodeURIComponent(urls.webcal)}`;
+        outlook.href = outlookSubscribeUrl(urls.https, urls.name || `9–5 Saved Places (${urls.ids.length})`);
+        for (const a of [apple, google, outlook]) a.removeAttribute("aria-disabled");
     } else {
-        apple.href = "#";
-        google.href = "#";
+        for (const a of [apple, google, outlook]) {
+            a.href = "#";
+            a.setAttribute("aria-disabled", "true");
+        }
     }
 }
 
+$("bundleNameInput").addEventListener("input", (e) => {
+    state.bundleName = e.target.value.slice(0, 80);
+    saveBundle();
+    renderBundleBar();
+    if (state.preserveBundleUrl) syncUrl(state.place);
+});
+
 $("bundleAddBtn").addEventListener("click", () => {
     const { place } = state;
+    if (!place.placeId || !PLACE_ID_RE(place.placeId) || isGoogleSourced(place)) {
+        setActionNote("This place can only be downloaded as a single .ics file.");
+        return;
+    }
+    const exists = state.bundle.some((b) => b.placeId === place.placeId);
+    if (exists) {
+        state.bundle = state.bundle.filter((b) => b.placeId !== place.placeId);
+        saveBundle();
+        syncLinks();
+        setActionNote(`Removed ${place.name} from bundle.`);
+        return;
+    }
     if (!HC.hasOpenHours(place.days, place.publicHoliday)) {
-        $("actionNote").textContent = "This place has no open hours to bundle.";
-        return;
-    }
-    if (!place.placeId || !PLACE_ID_RE.test(place.placeId)) {
-        $("actionNote").textContent = "Wait a moment for this place ID to load, then try again.";
-        return;
-    }
-    if (state.bundle.some((b) => b.placeId === place.placeId)) {
-        $("actionNote").textContent = `${place.name} is already in your bundle.`;
+        setActionNote("This place has no open hours to bundle.");
         return;
     }
     if (state.bundle.length >= MAX_BUNDLE) {
-        $("actionNote").textContent = `Bundles hold up to ${MAX_BUNDLE} places.`;
+        setActionNote(`Bundles hold up to ${MAX_BUNDLE} places.`);
         return;
     }
     state.bundle.push({ placeId: place.placeId, name: place.name });
     saveBundle();
     syncLinks();
-    $("actionNote").textContent = `Added ${place.name} to bundle (${state.bundle.length}).`;
+    setActionNote(`Added ${place.name} to bundle (${state.bundle.length}).`);
+});
+
+$("bundleCopyBtn").addEventListener("click", async () => {
+    const urls = bundleFeedUrls();
+    if (!urls) return;
+    const ok = await copyTextToClipboard(urls.https);
+    setActionNote(ok ? "Bundle feed URL copied." : urls.https);
+});
+
+$("bundleDownloadBtn").addEventListener("click", async () => {
+    const urls = bundleFeedUrls();
+    if (!urls) return;
+    const slug = HC.slugify(state.bundleName || `9-5-bundle-${urls.ids.length}`);
+    try {
+        const res = await fetch(urls.https);
+        if (res.ok) {
+            downloadBlobIcs(await res.text(), `${slug}.ics`);
+            setActionNote("Downloaded bundle .ics file.");
+            return;
+        }
+    } catch { /* fall through */ }
+    setActionNote("Could not download bundle right now.");
+});
+
+$("bundleAppleBtn").addEventListener("click", (e) => {
+    if (e.currentTarget.getAttribute("aria-disabled") === "true") e.preventDefault();
+});
+
+$("bundleGoogleBtn").addEventListener("click", async (e) => {
+    if (e.currentTarget.getAttribute("aria-disabled") === "true") {
+        e.preventDefault();
+        return;
+    }
+    const urls = bundleFeedUrls();
+    if (PLATFORM.isMobile && urls) {
+        e.preventDefault();
+        await copyTextToClipboard(urls.https);
+        setActionNote("Bundle URL copied — paste it at calendar.google.com on desktop (Other calendars → From URL), or tap .ics to import now.");
+    }
+});
+
+$("bundleOutlookBtn").addEventListener("click", (e) => {
+    if (e.currentTarget.getAttribute("aria-disabled") === "true") e.preventDefault();
 });
 
 $("bundleShareBtn").addEventListener("click", async () => {
     const ids = state.bundle.map((b) => b.placeId).filter(Boolean);
     if (!ids.length) return;
     const qs = new URLSearchParams({ bundle: ids.join(",") });
+    const bName = HC.clean(state.bundleName).slice(0, 80);
+    if (bName) qs.set("name", bName);
     if (HC.isHolidayMode(state.holidays)) qs.set("holidays", state.holidays);
     const url = `${location.origin}${location.pathname}?${qs.toString()}`;
     try {
-        await navigator.clipboard.writeText(url);
-        $("actionNote").textContent = "Bundle share link copied.";
-    } catch {
-        $("actionNote").textContent = url;
+        if (navigator.share && matchMedia("(pointer: coarse)").matches) {
+            await navigator.share({ title: bName ? `${bName} — 9–5` : "Opening Hours Bundle — 9–5", url });
+            setActionNote("Shared bundle link.");
+            return;
+        }
+        const ok = await copyTextToClipboard(url);
+        setActionNote(ok ? "Bundle share link copied." : url);
+    } catch (err) {
+        if (err?.name !== "AbortError") setActionNote(url);
     }
 });
 
 $("bundleClearBtn").addEventListener("click", () => {
     state.bundle = [];
+    state.bundleName = "";
     state.preserveBundleUrl = false;
     saveBundle();
     syncUrl(state.place);
     syncLinks();
-    $("actionNote").textContent = "Bundle cleared.";
+    setActionNote("Bundle cleared.");
 });
 
 $("downloadIcsLink").addEventListener("click", (e) => {
     e.preventDefault();
     if (e.currentTarget.getAttribute("aria-disabled") === "true") return;
     downloadCurrentIcs();
-    $("actionNote").textContent = "Downloaded .ics file.";
+    setActionNote("Downloaded .ics file.");
 });
 
 $("appleCalBtn").addEventListener("click", (e) => {
@@ -821,35 +1130,131 @@ $("appleCalBtn").addEventListener("click", (e) => {
     if (!feedUrls()) {
         e.preventDefault();
         downloadCurrentIcs();
-        $("actionNote").textContent = "Downloaded. Open the file to add it to Apple Calendar.";
+        setActionNote("Downloaded. Open the file to add it to Apple Calendar.");
     }
 });
 
-$("googleCalBtn").addEventListener("click", (e) => {
+$("googleCalBtn").addEventListener("click", async (e) => {
     if (e.currentTarget.getAttribute("aria-disabled") === "true") {
         e.preventDefault();
         return;
     }
-    if (feedUrls()) return;
-    downloadCurrentIcs();
-    $("actionNote").textContent = "Downloaded. In the Google Calendar tab, choose the file under Import.";
+    const feed = feedUrls();
+    if (!feed) {
+        downloadCurrentIcs();
+        setActionNote("Downloaded. In the Google Calendar tab, choose the file under Import.");
+        return;
+    }
+    if (PLATFORM.isMobile) {
+        e.preventDefault();
+        const copied = await copyTextToClipboard(feed.https);
+        $("urlBoxContainer").hidden = false;
+        setActionNote(
+            copied
+                ? "Feed URL copied — Google Calendar's mobile app ignores subscribe links. Paste at calendar.google.com on desktop (Other calendars → From URL), or:"
+                : "Google Calendar's mobile app ignores subscribe links. Copy the feed URL above on desktop, or:",
+            { actionLabel: "Download .ics", onAction: () => { downloadCurrentIcs(); setActionNote("Downloaded .ics file."); } },
+        );
+    }
 });
 
-function toggleUrlBox(force) {
-    const box = $("urlBoxContainer");
-    const show = force ?? box.hidden;
-    box.hidden = !show;
-    $("clockToggle").setAttribute("aria-expanded", String(show));
-    if (show) $("webCal").select();
+$("outlookCalBtn").addEventListener("click", (e) => {
+    if (e.currentTarget.getAttribute("aria-disabled") === "true") {
+        e.preventDefault();
+        return;
+    }
+    if (!feedUrls()) {
+        e.preventDefault();
+        downloadCurrentIcs();
+        setActionNote("Downloaded .ics — import it in Outlook under Add calendar → Upload from file.");
+    }
+});
+
+// ---------- Accessible Clipboard + VoiceOver repeat-announcement handling ----------
+
+let lastCopyMsg = "";
+const copyTimers = new WeakMap();
+
+async function copyTextToClipboard(text) {
+    if (!text) return false;
+    try {
+        await navigator.clipboard.writeText(text);
+        return true;
+    } catch {
+        const previousFocus = document.activeElement;
+        const field = Object.assign(document.createElement("textarea"), { value: text });
+        field.setAttribute("readonly", "");
+        field.style.cssText = "position:fixed;inset-block-start:0;opacity:0";
+        document.body.append(field);
+        field.select();
+        try {
+            return document.execCommand("copy");
+        } catch {
+            return false;
+        } finally {
+            field.remove();
+            previousFocus?.focus?.({ preventScroll: true });
+        }
+    }
 }
-$("clockToggle").addEventListener("click", () => toggleUrlBox());
-$("showUrlAction").addEventListener("click", () => toggleUrlBox(true));
+
+function reportCopyButton(button, ok) {
+    const tip = button.nextElementSibling;
+    clearTimeout(copyTimers.get(button));
+    button.removeAttribute("data-copied");
+    button.removeAttribute("data-failed");
+    let message = ok ? "Copied" : "Copy failed";
+    if (message === lastCopyMsg) message += "\u00A0"; // VoiceOver re-announces changed text
+    lastCopyMsg = message;
+    if (tip) tip.textContent = "";
+    void button.offsetWidth;
+    button.setAttribute(ok ? "data-copied" : "data-failed", "");
+    requestAnimationFrame(() => { if (tip) tip.textContent = message; });
+    copyTimers.set(button, setTimeout(() => {
+        button.removeAttribute("data-copied");
+        button.removeAttribute("data-failed");
+        if (tip) tip.textContent = "";
+    }, 2000));
+}
+
+async function handleCopyCommand(button, target) {
+    const text = target.matches("input, textarea") ? target.value : target.innerText.trim();
+    if (!text) return;
+    reportCopyButton(button, await copyTextToClipboard(text));
+}
+
+if ("CommandEvent" in window) {
+    document.addEventListener("command", (event) => {
+        if (event.command === "--copy") handleCopyCommand(event.source, event.target);
+    }, true);
+} else {
+    document.addEventListener("click", (event) => {
+        if (event.defaultPrevented) return;
+        const button = event.target.closest('button[command="--copy"]');
+        if (!button) return;
+        const target = document.getElementById(button.getAttribute("commandfor"));
+        if (target) handleCopyCommand(button, target);
+    });
+}
+
+$("showUrlAction").addEventListener("click", async () => {
+    const box = $("urlBoxContainer");
+    box.hidden = false;
+    const val = $("webCal").value;
+    if (val) {
+        const ok = await copyTextToClipboard(val);
+        reportCopyButton($("copyBtn"), ok);
+        setActionNote(ok ? "Feed URL copied." : "Select and copy the feed URL above.");
+    }
+    $("webCal").select();
+});
+
 function currentShareUrl() {
     const { place } = state;
     const qs = new URLSearchParams();
     if (place?.name) qs.set("name", place.name);
-    if (place?.placeId && PLACE_ID_RE.test(place.placeId)) qs.set("place", place.placeId);
-    if (HC.isHolidayMode(state.holidays)) qs.set("holidays", state.holidays);
+    if (place?.placeId && PLACE_ID_RE(place.placeId)) qs.set("place", place.placeId);
+    if (state.holidays === "none" || HC.isHolidayMode(state.holidays)) qs.set("holidays", state.holidays);
     const q = qs.toString();
     return `${location.origin}${location.pathname}${q ? `?${q}` : ""}`;
 }
@@ -859,28 +1264,14 @@ $("shareLinkBtn").addEventListener("click", async () => {
     try {
         if (navigator.share && matchMedia("(pointer: coarse)").matches) {
             await navigator.share({ title, url: shareUrl });
-            $("actionNote").textContent = "Shared link.";
+            setActionNote("Shared link.");
             return;
         }
-        await navigator.clipboard.writeText(shareUrl);
-        $("actionNote").textContent = "Share link copied.";
-    } catch {
-        $("actionNote").textContent = shareUrl;
+        const ok = await copyTextToClipboard(shareUrl);
+        setActionNote(ok ? "Share link copied." : shareUrl);
+    } catch (err) {
+        if (err?.name !== "AbortError") setActionNote(shareUrl);
     }
-});
-$("copyBtn").addEventListener("click", async () => {
-    const btn = $("copyBtn");
-    try {
-        await navigator.clipboard.writeText($("webCal").value);
-        btn.setAttribute("data-copied", "");
-        $("copyStatus").textContent = "Copied";
-    } catch {
-        $("copyStatus").textContent = "Copy failed";
-    }
-    setTimeout(() => {
-        btn.removeAttribute("data-copied");
-        $("copyStatus").textContent = "";
-    }, 2000);
 });
 
 // ---------- Controls ----------
@@ -899,19 +1290,26 @@ $("optSample").addEventListener("change", (e) => {
 });
 $("optHolidays").addEventListener("change", (e) => {
     const v = e.target.value;
-    state.holidays = HC.isHolidayMode(v) ? v : "";
+    state.holidays = v === "none" || HC.isHolidayMode(v) ? v : "";
     savePrefs({ holidays: state.holidays });
     syncUrl(state.place);
     syncLinks();
     renderCalendar();
 });
-document.addEventListener("keydown", (e) => {
+$("weekHoursToggle").addEventListener("click", () => {
+    const wrap = $("weekHoursToggle").closest(".week-hours-wrap");
+    const next = wrap.dataset.expanded !== "true";
+    wrap.dataset.expanded = String(next);
+    $("weekHoursToggle").setAttribute("aria-expanded", String(next));
+});
+// Scope week-navigation keyboard shortcuts strictly to the calendar sheet (never inside dialogs/inputs/map).
+document.querySelector(".cal-sheet").addEventListener("keydown", (e) => {
     if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey) return;
     if (["INPUT", "SELECT", "TEXTAREA"].includes(document.activeElement?.tagName)) return;
-    if (document.activeElement?.closest?.("#map")) return;
-    if (e.key === "ArrowLeft") step(-VISIBLE_DAYS);
-    else if (e.key === "ArrowRight") step(VISIBLE_DAYS);
-    else if (e.key === "t" || e.key === "T") { state.dayOffset = 0; renderCalendar(); }
+    if ($("eventInspector").open || $("hoursEditor").open) return;
+    if (e.key === "ArrowLeft") { e.preventDefault(); step(-VISIBLE_DAYS); }
+    else if (e.key === "ArrowRight") { e.preventDefault(); step(VISIBLE_DAYS); }
+    else if (e.key === "t" || e.key === "T") { e.preventDefault(); state.dayOffset = 0; renderCalendar(); }
 });
 
 function syncUrl(place) {
@@ -921,9 +1319,11 @@ function syncUrl(place) {
         const next = new URLSearchParams();
         if (state.preserveBundleUrl && state.bundle.length && state.bundle.some((b) => b.placeId === place.placeId)) {
             next.set("bundle", state.bundle.map((b) => b.placeId).join(","));
+            const bName = HC.clean(state.bundleName).slice(0, 80);
+            if (bName) next.set("name", bName);
         } else {
             state.preserveBundleUrl = false;
-            if (place === SAMPLE_PLACE && !HC.isHolidayMode(state.holidays)) {
+            if (place === SAMPLE_PLACE && !HC.isHolidayMode(state.holidays) && state.holidays !== "none") {
                 const mapParam = url.searchParams.get("map");
                 if (mapParam) next.set("map", mapParam);
                 url.search = next.toString();
@@ -931,11 +1331,11 @@ function syncUrl(place) {
                 return;
             }
             next.set("name", place.name);
-            if (place.placeId && PLACE_ID_RE.test(place.placeId)) {
+            if (place.placeId && PLACE_ID_RE(place.placeId)) {
                 next.set("place", place.placeId);
             }
         }
-        if (HC.isHolidayMode(state.holidays)) next.set("holidays", state.holidays);
+        if (state.holidays === "none" || HC.isHolidayMode(state.holidays)) next.set("holidays", state.holidays);
         // Preserve any explicit map override (?map=osm).
         const mapParam = url.searchParams.get("map");
         if (mapParam) next.set("map", mapParam);
@@ -945,6 +1345,7 @@ function syncUrl(place) {
 }
 
 function setPlace(place) {
+    isPendingLookup = false;
     state.place = place;
     state.dayOffset = 0;
     document.title = `${place.name} — 9–5${CONFIG.env ? ` (${CONFIG.env})` : ""}`;
@@ -955,7 +1356,7 @@ function setPlace(place) {
     // If hours came directly from OSM without an ID and we have a feed backend, quietly resolve
     // the Place ID in the background so webcal:// subscriptions work too.
     const base = HC.sanitizeHttpsUrl(CONFIG.backendUrl).replace(/\/+$/, "");
-    if (base && !place.placeId && place.name && HC.hasOpenHours(place.days, place.publicHoliday)) {
+    if (base && !place.placeId && !place.customFeedSpec && place.name && HC.hasOpenHours(place.days, place.publicHoliday)) {
         const q = new URLSearchParams({ q: [place.name, place.address].filter(Boolean).join(", ").slice(0, 200) });
         q.set("name", place.name.slice(0, 140));
         if (Number.isFinite(place.lat) && Number.isFinite(place.lng)) {
@@ -965,7 +1366,7 @@ function setPlace(place) {
         fetch(`${base}/hours/resolve?${q}`)
             .then((r) => (r.ok ? r.json() : null))
             .then((d) => {
-                if (d?.placeId && PLACE_ID_RE.test(d.placeId) && state.place === place) {
+                if (d?.placeId && PLACE_ID_RE(d.placeId) && state.place === place) {
                     place.placeId = d.placeId;
                     savePrefs({ placeId: d.placeId });
                     syncUrl(place);
@@ -1101,9 +1502,10 @@ function focusPin(lat, lng, pan = true) {
 
 function placeQueryCacheKey({ name = "", address = "", lat, lng, nearLat, nearLng, placeId = "" }) {
     if (placeId) return `pid:${placeId}`;
-    const n = String(name || "").normalize("NFC").trim().toLowerCase();
-    const a = String(address || "").normalize("NFC").trim().toLowerCase();
-    if (Number.isFinite(lat) && Number.isFinite(lng)) return `q:${n}|${lat.toFixed(4)}|${lng.toFixed(4)}`;
+    const n = String(name || "").normalize("NFC").replace(/\s+/g, " ").trim().toLowerCase();
+    const a = String(address || "").normalize("NFC").replace(/\s+/g, " ").trim().toLowerCase();
+    const snap = (v) => (Math.round(v * 2500) / 2500).toFixed(4);
+    if (Number.isFinite(lat) && Number.isFinite(lng)) return `q:${n}|${snap(lat)}|${snap(lng)}`;
     if (Number.isFinite(nearLat) && Number.isFinite(nearLng)) return `qn:${n}|${a}|${nearLat.toFixed(2)}|${nearLng.toFixed(2)}`;
     return n ? `q:${n}|${a}` : "";
 }
@@ -1112,10 +1514,10 @@ const inFlightPlaceFetch = new Map();
 
 async function fetchBackendPlace({ name = "", address = "", lat, lng, nearLat, nearLng, placeId = "" }) {
     const base = HC.sanitizeHttpsUrl(CONFIG.backendUrl).replace(/\/+$/, "");
-    if (!base) return null;
+    if (!base) return { ok: false, model: null, errorKind: "unconfigured" };
     const qKey = placeQueryCacheKey({ name, address, lat, lng, nearLat, nearLng, placeId });
     const cached = getCachedPlace(qKey);
-    if (cached) return cached;
+    if (cached) return { ok: true, model: cached, errorKind: "" };
     if (qKey && inFlightPlaceFetch.has(qKey)) return inFlightPlaceFetch.get(qKey);
 
     const reqPromise = (async () => {
@@ -1129,11 +1531,22 @@ async function fetchBackendPlace({ name = "", address = "", lat, lng, nearLat, n
         } else if (Number.isFinite(nearLat) && Number.isFinite(nearLng)) {
             qs.set("near", `${nearLat.toFixed(2)},${nearLng.toFixed(2)}`);
         }
-        const res = await fetch(`${base}/hours/place?${qs}`);
-        if (!res.ok) return null;
-        const bypassed = res.headers.get("X-Hours-Cache") === "BYPASS";
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), 8000);
+        let res;
+        try {
+            res = await fetch(`${base}/hours/place?${qs}`, { signal: ctrl.signal });
+        } catch {
+            return { ok: false, model: null, errorKind: navigator.onLine ? "busy" : "offline" };
+        } finally {
+            clearTimeout(timer);
+        }
+        if (res.status === 429) return { ok: false, model: null, errorKind: "rate_limited" };
+        if (res.status === 503 || res.status >= 500) return { ok: false, model: null, errorKind: "busy" };
+        if (!res.ok) return { ok: false, model: null, errorKind: "not_found" };
+        const bypassed = res.headers.get("X-Hours-Cache") === "BYPASS" || res.headers.get("X-Hours-Source") === "google";
         const d = await res.json();
-        if (!d || !Array.isArray(d.days)) return null;
+        if (!d || !Array.isArray(d.days)) return { ok: false, model: null, errorKind: "not_found" };
         const model = {
             placeId: d.placeId || "",
             name: d.name || name || "Place",
@@ -1154,7 +1567,7 @@ async function fetchBackendPlace({ name = "", address = "", lat, lng, nearLat, n
                 ? placeQueryCacheKey({ name: model.name, lat: model.lat, lng: model.lng })
                 : "",
         ], model, !bypassed);
-        return model;
+        return { ok: true, model, errorKind: "" };
     })();
     if (qKey) {
         inFlightPlaceFetch.set(qKey, reqPromise);
@@ -1181,22 +1594,37 @@ function showNearbyChooser(choices) {
 
 let selectSeq = 0;
 
-/** Show the clicked place right away so the page never looks stuck on the old one. */
+/** Show the clicked place right away and clear old hours so a previous place's schedule never flashes underneath. */
 function showPending(name) {
+    isPendingLookup = true;
     if (name && name !== "place") $("placeLabel").textContent = name;
     $("placeSubline").textContent = "Loading hours…";
+    $("placeLocalTime").hidden = true;
+    $("weekHours").replaceChildren();
+    const compact = $("weekHoursCompact");
+    if (compact) compact.textContent = "Loading hours…";
     setMapStatus(name && name !== "place" ? `Loading ${name}…` : "Loading…");
 }
 
-function showLookupFailed(failedName) {
+function showLookupFailed(item, errorKind = "not_found") {
+    isPendingLookup = false;
     const { place } = state;
     renderStatus(placeNow(place.utcOffsetMinutes, new Date(), place.timeZone));
     if (Number.isFinite(place.lat) && Number.isFinite(place.lng)) {
         focusPin(place.lat, place.lng, false);
     }
-    const label = failedName && failedName !== "place" ? `"${failedName}"` : "that place";
-    $("actionNote").textContent = `Couldn't load hours for ${label}.`;
-    setMapStatus(`Could not load hours for ${label}`);
+    const label = item?.name && item.name !== "place" ? `"${item.name}"` : "that place";
+    const msg = errorKind === "offline"
+        ? `You appear offline — couldn't load ${label}.`
+        : errorKind === "rate_limited"
+            ? "Too many lookups right now — try again in a minute."
+            : errorKind === "busy"
+                ? `Lookup service is busy — couldn't load ${label}.`
+                : `Couldn't load hours for ${label}.`;
+    setActionNote(msg, errorKind === "offline" || errorKind === "busy" || errorKind === "rate_limited"
+        ? { actionLabel: "Retry", onAction: () => selectCandidate(item, { pan: false }) }
+        : { actionLabel: "Enter hours", onAction: openHoursEditor });
+    setMapStatus(msg);
 }
 
 async function selectCandidate(item, { pan = true } = {}) {
@@ -1209,24 +1637,18 @@ async function selectCandidate(item, { pan = true } = {}) {
 
     if (item.placeId && !item.osmKey) {
         if (Number.isFinite(item.lat) && Number.isFinite(item.lng)) focusPin(item.lat, item.lng, pan);
-        try {
-            const p = await fetchBackendPlace({ placeId: item.placeId, name: item.name, lat: item.lat, lng: item.lng });
-            if (stale()) return false;
-            if (!p) {
-                showLookupFailed(item.name);
-                return false;
-            }
-            if (Number.isFinite(p.lat) && Number.isFinite(p.lng)) focusPin(p.lat, p.lng, pan);
-            if (p.placeId) savePrefs({ placeId: p.placeId });
-            setPlace(p);
-            setMapStatus(p.name);
-            return true;
-        } catch (err) {
-            if (stale()) return false;
-            console.error("Place lookup failed:", err);
-            showLookupFailed(item.name);
+        const res = await fetchBackendPlace({ placeId: item.placeId, name: item.name, lat: item.lat, lng: item.lng });
+        if (stale()) return false;
+        if (!res.ok || !res.model) {
+            showLookupFailed(item, res.errorKind);
             return false;
         }
+        const p = res.model;
+        if (Number.isFinite(p.lat) && Number.isFinite(p.lng)) focusPin(p.lat, p.lng, pan);
+        if (p.placeId) savePrefs({ placeId: p.placeId });
+        setPlace(p);
+        setMapStatus(p.name);
+        return true;
     }
 
     const parsed = parseOsmHours(item.openingHours);
@@ -1253,29 +1675,25 @@ async function selectCandidate(item, { pan = true } = {}) {
         return true;
     }
 
-    // Try shared 30-day cached backend waterfall (OSM -> HERE -> Google) first
-    try {
-        const backendHit = await fetchBackendPlace({
-            name: item.name,
-            address: item.address,
-            lat: item.lat,
-            lng: item.lng,
-            nearLat: item.nearLat,
-            nearLng: item.nearLng,
-        });
-        if (stale()) return false;
-        if (backendHit) {
-            if (Number.isFinite(backendHit.lat) && Number.isFinite(backendHit.lng)) {
-                focusPin(backendHit.lat, backendHit.lng, pan && !Number.isFinite(item.lat));
-            }
-            if (backendHit.placeId) savePrefs({ placeId: backendHit.placeId });
-            setPlace(backendHit);
-            setMapStatus(backendHit.name);
-            return true;
+    // Try shared edge-cached backend waterfall (OSM -> HERE -> Google) first.
+    const backendRes = await fetchBackendPlace({
+        name: item.name,
+        address: item.address,
+        lat: item.lat,
+        lng: item.lng,
+        nearLat: item.nearLat,
+        nearLng: item.nearLng,
+    });
+    if (stale()) return false;
+    if (backendRes.ok && backendRes.model) {
+        const backendHit = backendRes.model;
+        if (Number.isFinite(backendHit.lat) && Number.isFinite(backendHit.lng)) {
+            focusPin(backendHit.lat, backendHit.lng, pan && !Number.isFinite(item.lat));
         }
-    } catch (err) {
-        if (stale()) return false;
-        console.warn("Backend waterfall lookup error:", err);
+        if (backendHit.placeId) savePrefs({ placeId: backendHit.placeId });
+        setPlace(backendHit);
+        setMapStatus(backendHit.name);
+        return true;
     }
 
     if (stale()) return false;
@@ -1290,7 +1708,16 @@ async function selectCandidate(item, { pan = true } = {}) {
         utcOffsetMinutes: null,
         days: new Array(7).fill(undefined),
     });
-    setMapStatus(`No hours listed for ${item.name}`);
+    if (backendRes.errorKind === "busy" || backendRes.errorKind === "rate_limited" || backendRes.errorKind === "offline") {
+        const busyMsg = backendRes.errorKind === "offline"
+            ? "Offline — couldn't check hours."
+            : "Hours lookup is temporarily busy.";
+        setActionNote(busyMsg, { actionLabel: "Retry", onAction: () => selectCandidate(item, { pan: false }) });
+        setMapStatus(busyMsg);
+    } else {
+        setActionNote(`No opening hours listed for ${item.name}.`, { actionLabel: "Enter hours", onAction: openHoursEditor });
+        setMapStatus(`No hours listed for ${item.name}`);
+    }
     return true;
 }
 
@@ -1309,37 +1736,30 @@ function elementToOsmItem(raw) {
     };
 }
 
+/** Sequential Overpass fallback (never dual-blasts public mirrors simultaneously). */
 async function fetchOverpass(query, outerSignal, timeoutMs = 4500) {
     if (outerSignal?.aborted) throw outerSignal.reason || new DOMException("Aborted", "AbortError");
-    const controllers = [];
-    const onOuterAbort = () => controllers.forEach((c) => c.abort());
-    outerSignal?.addEventListener("abort", onOuterAbort, { once: true });
-    try {
-        return await Promise.any(OVERPASS_ENDPOINTS.map(async (endpoint) => {
-            const ctrl = new AbortController();
-            controllers.push(ctrl);
-            const timer = setTimeout(() => ctrl.abort(), timeoutMs);
-            try {
-                const res = await fetch(endpoint, {
-                    method: "POST",
-                    body: new URLSearchParams({ data: query }),
-                    signal: ctrl.signal,
-                });
-                if (!res.ok) throw new Error(`Overpass HTTP ${res.status}`);
-                return await res.json();
-            } finally {
-                clearTimeout(timer);
-            }
-        }));
-    } catch (err) {
+    const body = new URLSearchParams({ data: query });
+    let lastErr = new Error("Overpass unavailable");
+    for (const endpoint of OVERPASS_ENDPOINTS) {
         if (outerSignal?.aborted) throw outerSignal.reason || new DOMException("Aborted", "AbortError");
-        throw err;
-    } finally {
-        outerSignal?.removeEventListener("abort", onOuterAbort);
-        for (const c of controllers) {
-            try { c.abort(); } catch { /* ignore */ }
+        const ctrl = new AbortController();
+        const onOuterAbort = () => ctrl.abort();
+        outerSignal?.addEventListener("abort", onOuterAbort, { once: true });
+        const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+        try {
+            const res = await fetch(endpoint, { method: "POST", body, signal: ctrl.signal });
+            if (res.ok) return await res.json();
+            lastErr = new Error(`Overpass HTTP ${res.status}`);
+        } catch (err) {
+            if (outerSignal?.aborted) throw outerSignal.reason || new DOMException("Aborted", "AbortError");
+            lastErr = err;
+        } finally {
+            clearTimeout(timer);
+            outerSignal?.removeEventListener("abort", onOuterAbort);
         }
     }
+    throw lastErr;
 }
 
 function dedupeCandidates(list) {
@@ -1361,9 +1781,7 @@ function dedupeCandidates(list) {
 
 /** Handle clicking directly anywhere on the map (including tile labels and multi-tenant buildings). */
 async function selectAtMapPoint(lat, lng) {
-    let reqId = ++clickLookupId;
-    focusPin(lat, lng, false);
-
+    const reqId = ++clickLookupId;
     const zoom = map?.getZoom() || 16;
     const radius = zoom >= 18 ? 42 : zoom >= 16 ? 60 : zoom >= 14 ? 95 : 160;
     const candidates = [];
@@ -1376,14 +1794,18 @@ async function selectAtMapPoint(lat, lng) {
         }
     }
 
-    // 2. If view cache wasn't populated yet, run a fast bounded lookup
+    // 2. If view cache wasn't populated yet (or was truncated at 140), run a fast bounded lookup
     if (candidates.length === 0) {
         setMapStatus("Finding place…");
         const aroundQuery = `[out:json][timeout:3];nwr(around:${radius},${lat.toFixed(6)},${lng.toFixed(6)})["name"]${POI_TAG_FILTER};out tags center 8;`;
         const reverseUrl = `https://nominatim.openstreetmap.org/reverse?lat=${lat.toFixed(6)}&lon=${lng.toFixed(6)}&zoom=18&format=jsonv2&extratags=1&addressdetails=1`;
+        const revCtrl = new AbortController();
+        const revTimer = setTimeout(() => revCtrl.abort(), 3000);
         const [overpassRes, reverseRes] = await Promise.allSettled([
-            fetchOverpass(aroundQuery, null, 1800),
-            fetch(reverseUrl, { headers: { Accept: "application/json" } }).then((r) => (r.ok ? r.json() : null)),
+            fetchOverpass(aroundQuery, null, 2000),
+            fetch(reverseUrl, { headers: { Accept: "application/json" }, signal: revCtrl.signal })
+                .then((r) => (r.ok ? r.json() : null))
+                .finally(() => clearTimeout(revTimer)),
         ]);
         if (reqId !== clickLookupId) return;
 
@@ -1437,6 +1859,7 @@ async function selectAtMapPoint(lat, lng) {
 async function loadNearbyPois() {
     if (!map) return;
     if (map.getZoom() < 15) {
+        if (overpassAbort) overpassAbort.abort();
         poiLayer.clearLayers();
         loadedBounds = null;
         loadedPois = [];
@@ -1488,10 +1911,69 @@ async function loadNearbyPois() {
 
 const searchInput = $("placeSearchInput");
 const searchResults = $("placeSearchResults");
+const searchLive = $("searchLive");
+const searchCache = new Map();
 let searchAbort = null;
 let searchTimer = null;
+let activeSearchQuery = "";
 
 let activeSearchIndex = -1;
+
+function announceSearch(msg) {
+    if (searchLive) searchLive.textContent = msg;
+}
+
+/** Parse pasted Google Maps or Apple Maps URLs directly into a place lookup candidate. */
+function parsePastedMapsUrl(raw) {
+    const s = String(raw || "").trim();
+    if (!/^https?:\/\//i.test(s)) return null;
+    try {
+        const u = new URL(s);
+        const host = u.hostname.toLowerCase();
+        // Apple Maps: https://maps.apple.com/?q=Atomic+Cafe&ll=42.55,-70.87&address=...
+        if (host === "maps.apple.com" || host === "beta.maps.apple.com") {
+            const name = HC.clean(u.searchParams.get("q") || u.searchParams.get("name") || "");
+            const address = HC.clean(u.searchParams.get("address") || "");
+            const llM = /^(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)$/.exec(u.searchParams.get("ll") || u.searchParams.get("coordinate") || "");
+            const lat = llM ? Number(llM[1]) : NaN;
+            const lng = llM ? Number(llM[2]) : NaN;
+            if (name || (Number.isFinite(lat) && Number.isFinite(lng))) {
+                return { name: name || address || "Selected place", address, lat, lng };
+            }
+        }
+        // Google Maps: /maps/place/<Name>/@<lat>,<lng>... or !3d<lat>!4d<lng>
+        if (host.includes("google.") && u.pathname.includes("/maps")) {
+            const placePath = /\/maps\/place\/([^/@]+)/.exec(u.pathname);
+            let name = "";
+            if (placePath) {
+                try { name = HC.clean(decodeURIComponent(placePath[1].replace(/\+/g, " "))); } catch { name = ""; }
+            }
+            if (!name) name = HC.clean(u.searchParams.get("q") || u.searchParams.get("query") || "");
+            const allPins = [...s.matchAll(/!3d(-?\d+(?:\.\d+)?)!4d(-?\d+(?:\.\d+)?)/g)];
+            const lastPin = allPins.length ? allPins[allPins.length - 1] : null;
+            const viewAt = !lastPin ? /@(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)/.exec(s) : null;
+            const lat = lastPin ? Number(lastPin[1]) : NaN;
+            const lng = lastPin ? Number(lastPin[2]) : NaN;
+            const nearLat = viewAt ? Number(viewAt[1]) : NaN;
+            const nearLng = viewAt ? Number(viewAt[2]) : NaN;
+            if (name) return { name, address: "", lat, lng, nearLat, nearLng };
+        }
+    } catch { /* not a URL */ }
+    return null;
+}
+
+function panMapToArea(lat, lng, label) {
+    if (!Number.isFinite(lat) || !Number.isFinite(lng)) return;
+    if (mapMode === "apple" && amap && globalThis.mapkit) {
+        amap.setRegionAnimated(new mapkit.CoordinateRegion(
+            new mapkit.Coordinate(lat, lng),
+            new mapkit.CoordinateSpan(0.04, 0.04),
+        ), true);
+    } else if (map) {
+        map.setView([lat, lng], 14);
+    }
+    setMapStatus(`Moved map to ${label} — click any place to view hours`);
+}
 
 function setActiveSearchOption(index) {
     const opts = [...searchResults.querySelectorAll('[role="option"]')];
@@ -1518,7 +2000,15 @@ function closeSearch() {
     searchInput.removeAttribute("aria-activedescendant");
 }
 
-function renderSearchOptions(items) {
+function renderSearchLoading() {
+    searchResults.replaceChildren(el("li", "search-empty", "Searching…"));
+    searchResults.hidden = false;
+    searchInput.setAttribute("aria-expanded", "true");
+    activeSearchIndex = -1;
+    searchInput.removeAttribute("aria-activedescendant");
+}
+
+function renderSearchOptions(items, query = "") {
     searchResults.replaceChildren();
     activeSearchIndex = -1;
     searchInput.removeAttribute("aria-activedescendant");
@@ -1528,7 +2018,7 @@ function renderSearchOptions(items) {
         li.setAttribute("role", "option");
         li.setAttribute("aria-selected", "false");
         li.append(
-            el("span", "search-option-name", item.name),
+            el("span", "search-option-name", item.isArea ? `Pan map to ${item.name}` : item.name),
             item.address ? el("span", "search-option-sub", item.address) : null,
         );
         // Keep input focused on pointer down; trigger selection on click so VoiceOver/touch work cleanly.
@@ -1536,13 +2026,36 @@ function renderSearchOptions(items) {
         li.addEventListener("click", () => {
             searchInput.value = item.name;
             closeSearch();
-            selectCandidate(item, { pan: true });
+            if (item.isArea) panMapToArea(item.lat, item.lng, item.name);
+            else selectCandidate(item, { pan: true });
         });
         searchResults.append(li);
     });
 
     if (searchResults.children.length === 0) {
-        searchResults.append(el("li", "search-empty", "No matching places"));
+        if (query && query.length >= 2) {
+            const direct = el("li", "search-option");
+            direct.id = "search-opt-0";
+            direct.setAttribute("role", "option");
+            direct.setAttribute("aria-selected", "false");
+            direct.append(
+                el("span", "search-option-name", `Look up "${query}" directly`),
+                el("span", "search-option-sub", "Tip: add city or street for best match"),
+            );
+            direct.addEventListener("mousedown", (e) => e.preventDefault());
+            direct.addEventListener("click", () => {
+                closeSearch();
+                const c = getMapCenter() || validCenter(loadPrefs().center);
+                selectCandidate({ name: query, nearLat: c.lat, nearLng: c.lng }, { pan: true });
+            });
+            searchResults.append(direct);
+            announceSearch(`No map matches for ${query}. Press Enter to look up directly.`);
+        } else {
+            searchResults.append(el("li", "search-empty", "No matching places"));
+            announceSearch("No matching places");
+        }
+    } else {
+        announceSearch(`${searchResults.children.length} matching places`);
     }
     searchResults.hidden = false;
     searchInput.setAttribute("aria-expanded", "true");
@@ -1656,29 +2169,58 @@ function searchAppleCandidates(query, signal) {
                 finish([]);
                 return;
             }
-            finish(data.places.slice(0, 6).map((p) => ({
-                applePlace: true,
-                name: p.name || "Place",
-                address: p.formattedAddress || "",
-                lat: p.coordinate?.latitude,
-                lng: p.coordinate?.longitude,
-            })));
+            finish(data.places.slice(0, 6).map((p) => {
+                const isArea = !p.pointOfInterestCategory && Boolean(p.locality || p.administrativeArea || p.postCode) && !p.thoroughfare;
+                return {
+                    applePlace: true,
+                    isArea,
+                    name: p.name || "Place",
+                    address: p.formattedAddress || "",
+                    lat: p.coordinate?.latitude,
+                    lng: p.coordinate?.longitude,
+                };
+            }));
         }, { region: amap.region });
     });
 }
 
-async function runSearch(query) {
+async function runSearch(query, { allowNominatim = false } = {}) {
+    const pasted = parsePastedMapsUrl(query);
+    if (pasted) {
+        closeSearch();
+        searchInput.value = pasted.name;
+        selectCandidate(pasted, { pan: true });
+        return;
+    }
+    activeSearchQuery = query;
+    const center = getMapCenter();
+    const cacheKey = `${mapMode}|${allowNominatim ? "n" : "a"}|${query.toLowerCase()}|${center ? `${center.lat.toFixed(1)},${center.lng.toFixed(1)}` : ""}`;
+    const cached = searchCache.get(cacheKey);
+    if (cached) {
+        renderSearchOptions(cached, query);
+        return;
+    }
+
     if (searchAbort) searchAbort.abort();
     searchAbort = new AbortController();
     const signal = searchAbort.signal;
-    const center = getMapCenter();
+    renderSearchLoading();
 
     if (mapMode === "apple" && asearch) {
         const aItems = await searchAppleCandidates(query, signal);
-        if (!signal.aborted && aItems.length) {
-            renderSearchOptions(aItems);
+        if (signal.aborted) return;
+        if (aItems.length || !allowNominatim) {
+            if (searchCache.size >= 60) searchCache.delete(searchCache.keys().next().value);
+            searchCache.set(cacheKey, aItems);
+            renderSearchOptions(aItems, query);
             return;
         }
+    }
+
+    // Never hit public Nominatim on live keystrokes (OSMF autocomplete policy); only on explicit submit or OSM fallback.
+    if (!allowNominatim && mapMode === "apple") {
+        renderSearchOptions([], query);
+        return;
     }
 
     const params = new URLSearchParams({
@@ -1704,8 +2246,10 @@ async function runSearch(query) {
                 const street = [addr.house_number, addr.road].filter(Boolean).join(" ");
                 const city = addr.city || addr.town || addr.village || "";
                 const address = [street, city, addr.state, addr.postcode].filter(Boolean).join(", ") || r.display_name;
+                const isArea = ["place", "boundary", "postcode"].includes(r.category) || ["city", "town", "village", "postcode", "state", "country", "suburb"].includes(r.addresstype);
                 return {
                     osmKey: `${r.osm_type}/${r.osm_id}`,
+                    isArea,
                     name: r.name || r.display_name.split(",")[0],
                     address,
                     openingHours: r.extratags?.opening_hours || "",
@@ -1719,23 +2263,25 @@ async function runSearch(query) {
     }
     if (signal.aborted) return;
 
-    // Sort local matches near the current map view first.
-    if (center && items.length) {
-        items.sort((a, b) => distanceMeters(center.lat, center.lng, a.lat, a.lng) -
-            distanceMeters(center.lat, center.lng, b.lat, b.lng));
-    }
-
-    renderSearchOptions(items);
+    if (searchCache.size >= 60) searchCache.delete(searchCache.keys().next().value);
+    searchCache.set(cacheKey, items);
+    renderSearchOptions(items, query);
 }
 
 searchInput.addEventListener("input", () => {
     clearTimeout(searchTimer);
     const q = searchInput.value.trim();
-    if (q.length < 2) {
-        closeSearch();
+    if (parsePastedMapsUrl(q)) {
+        runSearch(q, { allowNominatim: false });
         return;
     }
-    searchTimer = setTimeout(() => runSearch(q), 280);
+    if (q !== activeSearchQuery) {
+        // Clear stale results from a previous query so pressing Enter never picks an old match.
+        closeSearch();
+    }
+    if (q.length < 3) return;
+    // 450ms debounce & 3-char min protects Apple MapKit JS 25k/day service quota at 10k DAU.
+    searchTimer = setTimeout(() => runSearch(q, { allowNominatim: false }), 450);
 });
 searchInput.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
@@ -1753,12 +2299,19 @@ searchInput.addEventListener("keydown", (e) => {
         return;
     }
     if (e.key === "Enter") {
+        e.preventDefault();
+        const q = searchInput.value.trim();
+        if (!q) return;
         const opts = [...searchResults.querySelectorAll('[role="option"]')];
-        const target = opts[activeSearchIndex >= 0 ? activeSearchIndex : 0];
-        if (target) {
-            e.preventDefault();
-            target.click();
+        if (!searchResults.hidden && q === activeSearchQuery && opts.length) {
+            const target = opts[activeSearchIndex >= 0 ? activeSearchIndex : 0];
+            if (target) {
+                target.click();
+                return;
+            }
         }
+        clearTimeout(searchTimer);
+        runSearch(q, { allowNominatim: true });
     }
 });
 document.addEventListener("pointerdown", (e) => {
@@ -1838,28 +2391,48 @@ async function initOsmMap() {
 async function fetchMapKitToken() {
     const base = HC.sanitizeHttpsUrl(CONFIG.backendUrl).replace(/\/+$/, "");
     if (!base) return null;
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 5000);
     try {
-        const res = await fetch(`${base}/hours/mapkit-token`);
+        const res = await fetch(`${base}/hours/mapkit-token`, { signal: ctrl.signal });
         if (!res.ok) return null;
         const data = await res.json();
         return data?.token || null;
     } catch {
         return null;
+    } finally {
+        clearTimeout(timer);
     }
 }
 
+let appleScriptPromise = null;
+
 function loadAppleMapKitScript() {
     if (globalThis.mapkit?.Map) return Promise.resolve();
-    return new Promise((resolve, reject) => {
+    if (appleScriptPromise) return appleScriptPromise;
+    appleScriptPromise = new Promise((resolve, reject) => {
+        let settled = false;
+        const finish = (ok, err) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            if (ok) resolve();
+            else {
+                appleScriptPromise = null;
+                reject(err || new Error("MapKit JS load failed"));
+            }
+        };
+        const timer = setTimeout(() => finish(false, new Error("MapKit JS timeout")), 7000);
         const s = document.createElement("script");
         s.src = "https://cdn.apple-mapkit.com/mk/5.x.x/mapkit.core.js";
         s.crossOrigin = "anonymous";
         s.dataset.libraries = "map,annotations,services";
         s.dataset.callback = "__initAppleMapKit";
-        globalThis.__initAppleMapKit = () => resolve();
-        s.onerror = reject;
+        globalThis.__initAppleMapKit = () => finish(true);
+        s.onerror = (err) => finish(false, err);
         document.head.append(s);
     });
+    return appleScriptPromise;
 }
 
 async function initAppleMap(initialToken) {
@@ -1873,7 +2446,7 @@ async function initAppleMap(initialToken) {
                 done(tok);
                 return;
             }
-            fetchMapKitToken().then((t) => { if (t) done(t); });
+            fetchMapKitToken().then((t) => done(t || ""));
         },
     });
 
@@ -1920,9 +2493,9 @@ async function initAppleMap(initialToken) {
             selectAtApplePoint(lat, lng);
             return;
         }
-        // Apple MapFeatureAnnotation.subtitle is usually a category ("Bakery"), not a street address.
+        // Apple MapFeatureAnnotation.subtitle is usually a category ("Bakery", "24-Hour Pharmacy"), not a street address.
         const rawSub = (ann.subtitle || "").trim();
-        const address = /\d/.test(rawSub) || rawSub.includes(",") ? rawSub : "";
+        const address = (/^\d+\s+\S/.test(rawSub) || /,\s*[A-Z]{2}\b/.test(rawSub)) ? rawSub : "";
         clickLookupId += 1; // cancel any earlier single-tap lookup
         selectCandidate({ name, address, lat, lng }, { pan: false });
     });
@@ -1940,7 +2513,7 @@ async function initAppleMap(initialToken) {
         clearTimeout(appleTapTimer);
         // Wait briefly so native POI "select" wins when the user clicked directly on a POI icon.
         appleTapTimer = setTimeout(() => {
-            if (Date.now() - lastAppleSelectAt < 250) return;
+            if (Date.now() - lastAppleSelectAt < 180) return;
             selectAtApplePoint(latitude, longitude);
         }, 120);
     });
@@ -1984,8 +2557,8 @@ async function initMap(tokenPromise, scriptPromise) {
     }
 
     // If the initial place finished loading before the map was ready, place its pin now.
-    if (Number.isFinite(state.place?.lat) && Number.isFinite(state.place?.lng)) {
-        const hasUrlTarget = Boolean(params.get("place") || (params.get("name") || "").trim().length >= 2);
+    if (!isPendingLookup && Number.isFinite(state.place?.lat) && Number.isFinite(state.place?.lng)) {
+        const hasUrlTarget = Boolean(params.get("place") || params.get("bundle") || (params.get("name") || "").trim().length >= 2);
         focusPin(state.place.lat, state.place.lng, hasUrlTarget);
     }
 }
@@ -2030,9 +2603,10 @@ function applyMapSize(size) {
     const mini = size === "mini";
     document.querySelector(".split").dataset.mapSize = mini ? "mini" : "full";
     const btn = $("mapSizeBtn");
+    const isNarrow = matchMedia("(max-width: 640px)").matches;
     btn.setAttribute("aria-pressed", String(mini));
-    btn.setAttribute("aria-label", mini ? "Expand map" : "Shrink map to corner");
-    btn.title = mini ? "Expand map" : "Shrink map";
+    btn.setAttribute("aria-label", isNarrow ? (mini ? "Show map" : "Hide map") : (mini ? "Expand map" : "Shrink map to corner"));
+    btn.title = isNarrow ? (mini ? "Show map" : "Hide map") : (mini ? "Expand map" : "Shrink map");
     // Leaflet caches its size; Apple Maps tracks container size on its own.
     if (map) requestAnimationFrame(() => map.invalidateSize());
 }
@@ -2042,9 +2616,11 @@ $("mapSizeBtn").addEventListener("click", () => {
     applyMapSize(next);
     savePrefs({ mapSize: next });
 });
+matchMedia("(max-width: 640px)").addEventListener("change", () => applyMapSize(document.querySelector(".split").dataset.mapSize));
 
 // ---------- Boot ----------
 
+$("subscribeButtons").dataset.platform = PLATFORM.id;
 const bootParams = new URLSearchParams(location.search);
 // Start MapKit token + script fetch before initial calendar render so both overlap in parallel.
 const earlyMkToken = bootParams.get("map") !== "osm" ? fetchMapKitToken() : null;
@@ -2059,15 +2635,18 @@ state.showSample = loadPrefs().showSampleUserCal ?? false;
 $("optSample").checked = state.showSample;
 const urlHoliday = (bootParams.get("holidays") || "").trim().toLowerCase();
 const savedHolidays = loadPrefs().holidays;
-state.holidays = HC.isHolidayMode(urlHoliday)
+state.holidays = urlHoliday === "none" || HC.isHolidayMode(urlHoliday)
     ? urlHoliday
-    : (HC.isHolidayMode(savedHolidays) ? savedHolidays : "");
+    : (savedHolidays === "none" || HC.isHolidayMode(savedHolidays) ? savedHolidays : "");
 $("optHolidays").value = state.holidays;
-const urlBundleIds = HC.parseBundleIds(bootParams.get("bundle"), MAX_BUNDLE);
+const urlBundleIds = HC.parseBundleIds(bootParams.get("bundle"), MAX_BUNDLE).filter((id) => HC.sourceForPlaceId(id) !== "google");
 const savedBundle = Array.isArray(loadPrefs().bundle)
-    ? loadPrefs().bundle.filter((b) => b && PLACE_ID_RE.test(b.placeId || "")).slice(0, MAX_BUNDLE)
+    ? loadPrefs().bundle.filter((b) => b && PLACE_ID_RE(b.placeId || "") && HC.sourceForPlaceId(b.placeId) !== "google").slice(0, MAX_BUNDLE)
     : [];
 state.preserveBundleUrl = urlBundleIds.length > 0;
+state.bundleName = urlBundleIds.length
+    ? HC.clean(bootParams.get("name") || "").slice(0, 80)
+    : HC.clean(loadPrefs().bundleName || "").slice(0, 80);
 state.bundle = urlBundleIds.length
     ? urlBundleIds.map((placeId) => ({
         placeId,
@@ -2075,23 +2654,25 @@ state.bundle = urlBundleIds.length
     }))
     : savedBundle;
 if (urlBundleIds.length) {
-    // Hydrate bundled place labels quietly in parallel so shared ?bundle= links show real names.
-    Promise.all(urlBundleIds.map((placeId) => fetchBackendPlace({ placeId }).catch(() => null)))
-        .then((places) => {
-            places.forEach((p, idx) => {
-                if (p?.name && state.bundle[idx]?.placeId === urlBundleIds[idx]) {
-                    state.bundle[idx].name = p.name;
-                }
+    // Hydrate bundled place labels quietly in parallel, matching by placeId (never index) so removals can't desync.
+    Promise.all(urlBundleIds.map((placeId) => fetchBackendPlace({ placeId }).catch(() => ({ ok: false, model: null }))))
+        .then((results) => {
+            results.forEach((res, idx) => {
+                const targetId = urlBundleIds[idx];
+                const entry = state.bundle.find((b) => b.placeId === targetId);
+                if (!entry) return;
+                if (res?.ok && res.model?.name) entry.name = res.model.name;
+                else if (entry.name === "Loading…") entry.name = "";
             });
             saveBundle();
             renderBundleBar();
         });
 }
 const urlPlaceId = bootParams.get("place") || urlBundleIds[0] || "";
-const initialPlaceName = (bootParams.get("name") || "").trim().slice(0, 140);
+const initialPlaceName = urlBundleIds.length ? "" : (bootParams.get("name") || "").trim().slice(0, 140);
 const savedPlaceId = !urlPlaceId && initialPlaceName.length < 2 ? loadPrefs().placeId : "";
 const initialPlaceId = urlPlaceId || savedPlaceId;
-if (initialPlaceId && PLACE_ID_RE.test(initialPlaceId)) {
+if (initialPlaceId && PLACE_ID_RE(initialPlaceId)) {
     // Load the saved or requested place immediately in parallel with the map instead of flashing the sample place.
     selectCandidate({ placeId: initialPlaceId, name: initialPlaceName || "place" }, { pan: Boolean(urlPlaceId) })
         .then((ok) => {
@@ -2099,7 +2680,7 @@ if (initialPlaceId && PLACE_ID_RE.test(initialPlaceId)) {
             if (!urlPlaceId) savePrefs({ placeId: "" });
             setPlace(SAMPLE_PLACE);
             if (urlPlaceId) {
-                $("actionNote").textContent = "Couldn't load that shared place link. Showing sample place instead.";
+                setActionNote("Couldn't load that shared place link. Showing sample place instead.");
             }
         });
 } else if (initialPlaceName.length >= 2) {
@@ -2108,7 +2689,7 @@ if (initialPlaceId && PLACE_ID_RE.test(initialPlaceId)) {
         .then((ok) => {
             if (ok || selectSeq > 1) return;
             setPlace(SAMPLE_PLACE);
-            $("actionNote").textContent = `Couldn't find "${initialPlaceName}". Showing sample place instead.`;
+            setActionNote(`Couldn't find "${initialPlaceName}". Showing sample place instead.`);
         });
 } else {
     setPlace(SAMPLE_PLACE);
@@ -2117,7 +2698,7 @@ initMap(earlyMkToken, earlyMkScript);
 
 // Keep "Open now" and the red now-line live without rebuilding the 7-day grid every minute.
 function refreshLiveClock() {
-    if (document.hidden) return;
+    if (document.hidden || isPendingLookup) return;
     const now = placeNow(state.place.utcOffsetMinutes, new Date(), state.place.timeZone);
     const dateKey = `${now.date.y}-${now.date.m}-${now.date.d}`;
     if (dateKey !== lastRenderedDateKey) {

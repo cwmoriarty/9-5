@@ -1,10 +1,22 @@
 {
   "name": "nine-to-five",
   "main": "worker.js",
-  "compatibility_date": "2025-01-01",
+  "compatibility_date": "2026-03-01",
   "routes": [
     { "pattern": "9-5.app/*", "zone_name": "9-5.app" },
     { "pattern": "www.9-5.app/*", "zone_name": "9-5.app" }
+  ],
+  "assets": {
+    "directory": "../public",
+    "binding": "ASSETS",
+    "run_worker_first": ["/", "/index.html", "/hours/*"]
+  },
+  "d1_databases": [
+    {
+      "binding": "HOURS_DB",
+      "database_name": "nine-to-five-cache",
+      "database_id": "185f7ffe-cc6b-4c5f-be2e-30a1fdeed5a1"
+    }
   ],
   "kv_namespaces": [
     {
@@ -14,8 +26,10 @@
   ],
   "observability": {
     "enabled": true,
+    "head_sampling_rate": 0.05,
     "traces": {
-      "enabled": true
+      "enabled": true,
+      "head_sampling_rate": 0.05
     }
   }
 }

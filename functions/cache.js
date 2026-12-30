@@ -49,6 +49,18 @@ async function getOrFetch(cache, inFlight, key, ttlMs, fetcher) {
     return promise;
 }
 
+function normalizeIpKey(rawIp) {
+    const ip = String(rawIp || "unknown").trim().toLowerCase().replace(/^::ffff:/, "");
+    if (!ip.includes(":")) return ip || "unknown";
+    // Collapse IPv6 addresses to /64 prefix so rotating host IIDs cannot evade per-IP rate limits.
+    const parts = ip.split("::");
+    const left = parts[0] ? parts[0].split(":").filter(Boolean) : [];
+    const right = parts[1] ? parts[1].split(":").filter(Boolean) : [];
+    const fill = parts.length === 2 ? Math.max(0, 8 - left.length - right.length) : 0;
+    const full = [...left, ...Array(fill).fill("0"), ...right].slice(0, 4).map((g) => g.padStart(4, "0"));
+    return full.join(":") + "::/64";
+}
+
 class RateLimiter {
     constructor({ windowMs, max, maxKeys = 4096 }) {
         this.windowMs = windowMs;
@@ -57,22 +69,26 @@ class RateLimiter {
         this.hits = new Map();
     }
 
-    allow(key, now = Date.now()) {
+    allow(key, now = Date.now(), cost = 1) {
+        const weight = Math.max(1, Number(cost) || 1);
         const cur = this.hits.get(key);
         if (!cur || cur.resetAt <= now) {
             if (cur) {
-                // Delete expired entry first so refreshing an existing IP never evicts another active IP's counter,
-                // and keeps Map insertion order sorted monotonically by resetAt.
                 this.hits.delete(key);
             } else if (this.hits.size >= this.maxKeys) {
                 this.hits.delete(this.hits.keys().next().value);
             }
-            this.hits.set(key, { count: 1, resetAt: now + this.windowMs });
+            if (weight > this.max) return false;
+            this.hits.set(key, { count: weight, resetAt: now + this.windowMs });
             return true;
         }
-        if (cur.count >= this.max) return false;
-        cur.count += 1;
+        if (cur.count + weight > this.max) return false;
+        cur.count += weight;
         return true;
+    }
+
+    allowCost(key, cost, now = Date.now()) {
+        return this.allow(key, now, cost);
     }
 }
 
@@ -81,6 +97,12 @@ class DailyBudget {
         this.max = maxPerUtcDay;
         this.day = "";
         this.count = 0;
+    }
+
+    canConsume(now = new Date()) {
+        const utcDay = now.toISOString().slice(0, 10);
+        if (utcDay !== this.day) return this.max > 0;
+        return this.count < this.max;
     }
 
     consume(now = new Date()) {
@@ -95,4 +117,4 @@ class DailyBudget {
     }
 }
 
-module.exports = { TtlCache, getOrFetch, RateLimiter, DailyBudget };
+module.exports = { TtlCache, getOrFetch, RateLimiter, DailyBudget, normalizeIpKey };

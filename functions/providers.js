@@ -36,14 +36,22 @@ function parseHereOpeningHours(openingHours) {
         let matchedAny = false;
         for (const rule of block.structured) {
             const sm = /^T(\d{2})(\d{2})(?:\d{2})?$/.exec(rule?.start || "");
-            const dm = /^PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?$/.exec(rule?.duration || "");
-            if (!sm || !dm) continue;
+            const rawDur = String(rule?.duration || "").trim();
+            let durMin = 0;
+            if (/^P1D$/i.test(rawDur)) {
+                durMin = 1440;
+            } else {
+                const dm = /^PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?$/i.exec(rawDur);
+                if (!dm) continue;
+                durMin = Number(dm[1] || 0) * 60 + Number(dm[2] || 0) + (Number(dm[3] || 0) >= 30 ? 1 : 0);
+            }
+            if (!sm || durMin <= 0) continue;
             const start = Number(sm[1]) * 60 + Number(sm[2]);
-            const durMin = Number(dm[1] || 0) * 60 + Number(dm[2] || 0);
-            if (durMin <= 0) continue;
 
             const rec = String(rule.recurrence || "");
-            const bydayMatch = /BYDAY[:=]([A-Z,]+)/i.exec(rec);
+            // Skip seasonal month-scoped rules rather than applying them year-round.
+            if (/BYMONTH[:=]/i.test(rec) || /FREQ[:=]YEARLY/i.test(rec)) continue;
+            const bydayMatch = /BYDAY[:=]([A-Z,\s]+)/i.exec(rec);
             const dayIndices = bydayMatch
                 ? bydayMatch[1].toUpperCase().split(",").map((tok) => BYDAY_MAP[tok.trim()]).filter((n) => n !== undefined)
                 : [0, 1, 2, 3, 4, 5, 6];
@@ -113,7 +121,10 @@ const CF_IPV4_CIDRS = [
 });
 
 const CF_IPV6_PREFIXES = [
-    "2400:cb00:", "2606:4700:", "2803:f800:", "2405:b500:", "2405:8100:", "2a06:98c0:", "2c0f:f248:",
+    "2400:cb00:", "2606:4700:", "2803:f800:", "2405:b500:", "2405:8100:",
+    "2a06:98c0:", "2a06:98c1:", "2a06:98c2:", "2a06:98c3:",
+    "2a06:98c4:", "2a06:98c5:", "2a06:98c6:", "2a06:98c7:",
+    "2c0f:f248:",
 ];
 
 function ipv4ToUint32(ip) {

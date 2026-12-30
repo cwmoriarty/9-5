@@ -35,14 +35,14 @@ export function shortTime(min) {
 }
 
 export function rangeLabel(start, end) {
-    if (start === 0 && end >= 1440) return "Open 24 hours";
+    if (start === 0 && end === 1440) return "Open 24 hours";
     return `${longTime(start)} – ${longTime(end)}`;
 }
 
 export function allDayLabel(ranges) {
     if (ranges === undefined || ranges === null) return "Hours not listed";
     if (ranges.length === 0) return "Closed";
-    if (ranges.length === 1 && ranges[0].start === 0 && ranges[0].end >= 1440) return "Open 24 hours";
+    if (ranges.length === 1 && ranges[0].start === 0 && ranges[0].end === 1440) return "Open 24 hours";
     return ranges.map((r) => `${shortTime(r.start)}–${shortTime(r.end)}`).join(", ");
 }
 
@@ -111,8 +111,9 @@ export function layoutDay({ blocks, samples, win }) {
     const pct = (min) => Math.max(0, Math.min(100, ((min - win.startHour * 60) / spanMin) * 100));
 
     const open = blocks.map((b) => {
-        const topPct = pct(b.start);
-        const bottomPct = Math.max(topPct + 4, pct(b.end));
+        const rawTop = pct(b.start);
+        const topPct = Math.min(96, rawTop);
+        const bottomPct = Math.min(100, Math.max(topPct + 4, pct(b.end)));
         return { ...b, topPct, heightPct: bottomPct - topPct, bottomPct };
     });
     const personal = samples.map((s) => {
@@ -182,22 +183,53 @@ export function addDays(date, offset) {
     return { y, m, d, weekday: t.getUTCDay(), key: `${y}-${String(m + 1).padStart(2, "0")}-${String(d).padStart(2, "0")}` };
 }
 
-/** Open/closed status at a place-local weekday + minute. */
+/** Open/closed status at a place-local weekday + minute, including carry-over and next opening time. */
 export function openStatus(days, weekday, minutes) {
     for (const b of blocksForWeekday(days, weekday)) {
         if (minutes >= b.start && minutes < b.end) {
-            const allDay = b.rangeStart === 0 && b.rangeEnd >= 1440;
-            return { open: true, closes: allDay ? null : b.rangeEnd };
+            const allDay = b.rangeStart === 0 && b.rangeEnd === 1440;
+            return { open: true, closes: allDay ? null : b.rangeEnd, carry: Boolean(b.carry) };
         }
     }
     const known = days.some((r) => r !== undefined && r !== null);
-    return { open: false, known };
+    let nextOpen = null;
+    if (known) {
+        for (let offset = 0; offset < 7; offset++) {
+            const wd = (weekday + offset) % 7;
+            const ranges = days[wd];
+            if (!Array.isArray(ranges) || ranges.length === 0) continue;
+            for (const r of ranges) {
+                if (offset === 0 && r.start <= minutes) continue;
+                nextOpen = { weekday: wd, start: r.start, isToday: offset === 0, isTomorrow: offset === 1 };
+                break;
+            }
+            if (nextOpen) break;
+        }
+    }
+    return { open: false, known, nextOpen };
 }
+
+const FRACTIONAL_OFFSET_TZ = {
+    "-210": "America/St_Johns",
+    "-150": "America/St_Johns",
+    "210": "Asia/Tehran",
+    "270": "Asia/Kabul",
+    "330": "Asia/Kolkata",
+    "345": "Asia/Kathmandu",
+    "390": "Asia/Yangon",
+    "570": "Australia/Adelaide",
+    "630": "Australia/Adelaide",
+    "765": "Pacific/Chatham",
+    "825": "Pacific/Chatham",
+};
 
 /** Pick an IANA zone for the downloaded file from the place's UTC offset. */
 export function guessTimeZone(utcOffsetMinutes, browserZone, browserOffsetMinutes) {
     if (!Number.isFinite(utcOffsetMinutes) || utcOffsetMinutes === browserOffsetMinutes) return browserZone;
-    if (utcOffsetMinutes % 60 !== 0) return "UTC";
+    if (utcOffsetMinutes % 60 !== 0) {
+        return FRACTIONAL_OFFSET_TZ[String(Math.round(utcOffsetMinutes))] || "UTC";
+    }
     const h = utcOffsetMinutes / 60;
-    return h === 0 ? "UTC" : `Etc/GMT${h > 0 ? "-" : "+"}${Math.abs(h)}`;
+    if (h === 0 || h < -12 || h > 14) return "UTC";
+    return `Etc/GMT${h > 0 ? "-" : "+"}${Math.abs(h)}`;
 }

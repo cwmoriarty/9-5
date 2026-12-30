@@ -50,6 +50,21 @@ test("parseHereOpeningHours handles overnight hours, multiple blocks, and empty 
         },
     ]);
     assert.deepEqual(multi[1], [{ start: 540, end: 1020 }]);
+
+    // P1D, PT23H59M59S, spaces in BYDAY, and skipping seasonal BYMONTH rules
+    const edgeHere = parseHereOpeningHours([
+        {
+            structured: [
+                { start: "T000000", duration: "P1D", recurrence: "FREQ:DAILY;BYDAY:MO, TU" },
+                { start: "T000000", duration: "PT23H59M59S", recurrence: "FREQ:DAILY;BYDAY:WE" },
+                { start: "T090000", duration: "PT08H00M", recurrence: "FREQ:YEARLY;BYMONTH:7;BYDAY:TH" },
+            ],
+        },
+    ]);
+    assert.deepEqual(edgeHere[1], [{ start: 0, end: 1440 }]);
+    assert.deepEqual(edgeHere[2], [{ start: 0, end: 1440 }]);
+    assert.deepEqual(edgeHere[3], [{ start: 0, end: 1440 }]);
+    assert.deepEqual(edgeHere[4], []); // seasonal July-only rule skipped
 });
 
 test("nameMatches rejects nearby different businesses and matches accented or non-Latin names", () => {
@@ -61,6 +76,10 @@ test("nameMatches rejects nearby different businesses and matches accented or no
     assert.equal(_test.nameMatches("Taquería El Sol", "Taqueria El Sol"), true);
     assert.equal(_test.nameMatches("Bräuhaus Straße", "Brauhaus Strasse"), true);
     assert.equal(_test.nameMatches("東京カフェ", "東京カフェ"), true);
+    assert.equal(_test.nameMatches("東京カフェ渋谷店", "東京カフェ"), true);
+    assert.equal(_test.nameMatches("Starbucks Coffee", "Starbucks"), true);
+    assert.equal(_test.nameMatches("CVS Pharmacy", "CVS"), true);
+    assert.equal(_test.nameMatches("Target Store", "Target"), true);
     assert.equal(_test.nameMatches("Кафе Пушкин", "Кафе Пушкин"), true);
     assert.equal(_test.nameMatches("The Cabot Lodge", "The Cabot"), false);
     assert.equal(_test.nameMatches("Cabot Street Pub", "The Cabot"), false);
@@ -101,6 +120,7 @@ test("parseOsmOpeningHours, PH rules, stripHereAddressPrefix, and parseUtcOffset
     assert.equal(isCloudflareIp("104.16.12.34"), true);
     assert.equal(isCloudflareIp("172.64.5.9"), true);
     assert.equal(isCloudflareIp("2606:4700::1"), true);
+    assert.equal(isCloudflareIp("2a06:98c1::1"), true);
     assert.equal(isCloudflareIp("203.0.113.9"), false);
     assert.equal(isCloudflareIp("8.8.8.8"), false);
 

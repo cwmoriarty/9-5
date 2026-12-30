@@ -1,16 +1,17 @@
 // Lightweight PWA Service Worker for 9-5.app
 // - Navigations: NetworkFirst with cached offline shell fallback
 // - Versioned static assets & icons: CacheFirst
-// - Non-bypassed /hours/place responses: StaleWhileRevalidate (bounded to 80 entries)
-const SHELL_CACHE = "nine-to-five-shell-v10";
-const API_CACHE = "nine-to-five-api-v1";
+// - Non-Google /hours/place responses: CacheFirst for 7 days (bounded to 80 entries),
+//   evicting entries if upstream later returns BYPASS or 404.
+const SHELL_CACHE = "nine-to-five-shell-v12";
+const API_CACHE = "nine-to-five-api-v2";
 const MAX_API_ENTRIES = 80;
+const API_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const PRECACHE_URLS = [
-    "/",
-    "./app.css?v=10",
-    "./hourscal.js?v=10",
-    "./app.mjs?v=10",
-    "./preview.mjs?v=10",
+    "./app.css?v=12",
+    "./hourscal.js?v=12",
+    "./app.mjs?v=12",
+    "./preview.mjs?v=12",
     "./manifest.webmanifest",
     "./favicon.svg",
     "./icon-192.png",
@@ -20,7 +21,6 @@ self.addEventListener("install", (event) => {
     event.waitUntil(
         caches.open(SHELL_CACHE)
             .then((cache) => cache.addAll(PRECACHE_URLS))
-            .catch(() => {})
             .then(() => self.skipWaiting()),
     );
 });
@@ -35,12 +35,25 @@ self.addEventListener("activate", (event) => {
     );
 });
 
-async function trimCache(cacheName, maxEntries) {
-    const cache = await caches.open(cacheName);
+async function trimCache(cache, maxEntries) {
     const keys = await cache.keys();
     if (keys.length > maxEntries) {
         await Promise.all(keys.slice(0, keys.length - maxEntries).map((k) => cache.delete(k)));
     }
+}
+
+function isCacheablePlaceRes(res) {
+    return res.ok
+        && res.headers.get("X-Hours-Cache") !== "BYPASS"
+        && res.headers.get("X-Hours-Source") !== "google";
+}
+
+async function putStamped(cache, request, res) {
+    const headers = new Headers(res.headers);
+    headers.set("X-Sw-Cached-At", String(Date.now()));
+    const body = await res.clone().arrayBuffer();
+    await cache.put(request, new Response(body, { status: res.status, statusText: res.statusText, headers }));
+    await trimCache(cache, MAX_API_ENTRIES);
 }
 
 self.addEventListener("fetch", (event) => {
@@ -70,24 +83,35 @@ self.addEventListener("fetch", (event) => {
     }
 
     if (url.pathname === "/hours/place") {
-        const reval = (async () => {
-            const cache = await caches.open(API_CACHE);
-            const res = await fetch(request);
-            // Respect X-Hours-Cache: BYPASS (Google Places ToS non-persistent policy).
-            if (res.ok && res.headers.get("X-Hours-Cache") !== "BYPASS") {
-                await cache.put(request, res.clone());
-                await trimCache(API_CACHE, MAX_API_ENTRIES);
-            }
-            return res;
-        })().catch(() => null);
-        event.waitUntil(reval);
         event.respondWith((async () => {
             const cache = await caches.open(API_CACHE);
             const cached = await cache.match(request);
-            return cached || (await reval) || new Response(JSON.stringify({ error: "Offline" }), {
-                status: 503,
-                headers: { "Content-Type": "application/json" },
-            });
+            const cachedAt = Number(cached?.headers.get("X-Sw-Cached-At") || 0);
+            const isFresh = Boolean(cached && cachedAt && (Date.now() - cachedAt) < API_TTL_MS);
+            if (isFresh) return cached;
+
+            const fetchAndUpdate = (async () => {
+                const res = await fetch(request);
+                if (isCacheablePlaceRes(res)) {
+                    await putStamped(cache, request, res);
+                } else if (res.status === 404 || res.headers.get("X-Hours-Cache") === "BYPASS" || res.headers.get("X-Hours-Source") === "google") {
+                    await cache.delete(request);
+                }
+                return res;
+            })();
+
+            if (cached) {
+                event.waitUntil(fetchAndUpdate.catch(() => {}));
+                return cached;
+            }
+            try {
+                return await fetchAndUpdate;
+            } catch {
+                return new Response(JSON.stringify({ error: "Offline" }), {
+                    status: 503,
+                    headers: { "Content-Type": "application/json" },
+                });
+            }
         })());
         return;
     }

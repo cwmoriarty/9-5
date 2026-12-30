@@ -2,7 +2,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const HC = require("../hourscal");
-const { TtlCache, getOrFetch, RateLimiter, DailyBudget } = require("../cache");
+const { TtlCache, getOrFetch, RateLimiter, DailyBudget, normalizeIpKey } = require("../cache");
 
 test("sanitizeHttpsUrl rejects non-https, whitespace, CRLF, and control chars", () => {
     assert.equal(HC.sanitizeHttpsUrl("https://9-5.app/place?a=1"), "https://9-5.app/place?a=1");
@@ -83,19 +83,29 @@ test("DailyBudget caps daily calls and resets on next UTC day", () => {
     assert.equal(budget.consume(d2), true);
 });
 
-test("clientIp rejects spoofed CF-Connecting-IP on direct origin requests", () => {
+test("clientIp rejects spoofed CF-Connecting-IP and Fastly-Client-Ip on direct origin requests", () => {
     const { _test } = require("../index");
-    // Direct attacker spoofing CF-Connecting-IP -> ignored because fastly-client-ip is not Cloudflare
+    // Direct attacker spoofing BOTH fastly-client-ip (Cloudflare IP) and cf-connecting-ip -> ignored because peer req.ip is not Cloudflare
     assert.equal(_test.clientIp({
-        headers: { "cf-connecting-ip": "1.1.1.1", "fastly-client-ip": "203.0.113.42" },
+        headers: { "cf-connecting-ip": "1.1.1.1", "fastly-client-ip": "104.16.0.1" },
         ip: "203.0.113.42",
     }), "203.0.113.42");
 
-    // Legitimate Cloudflare Worker hop -> trusted because fastly-client-ip is a Cloudflare edge IP
+    // Legitimate trusted edge hop (verified via X-Origin-Secret) -> uses CF-Connecting-IP
     assert.equal(_test.clientIp({
-        headers: { "cf-connecting-ip": "198.51.100.77", "fastly-client-ip": "172.64.12.9" },
+        headers: { "cf-connecting-ip": "198.51.100.77" },
         ip: "172.64.12.9",
-    }), "198.51.100.77");
+    }, true), "198.51.100.77");
+
+    // IPv6 host IIDs collapse to /64 so rotating addresses share one rate-limit bucket
+    assert.equal(normalizeIpKey("2001:db8:abcd:1::42"), normalizeIpKey("2001:db8:abcd:1::9999"));
+    assert.equal(normalizeIpKey("2001:db8:abcd:1::42"), "2001:0db8:abcd:0001::/64");
+
+    // Weighted RateLimiter cost protects multi-place bundles against amplification
+    const wrl = new RateLimiter({ windowMs: 1000, max: 10 });
+    assert.equal(wrl.allowCost("ip1", 8, 100), true);
+    assert.equal(wrl.allowCost("ip1", 3, 200), false);
+    assert.equal(wrl.allowCost("ip1", 2, 200), true);
 });
 
 test("getOrFetch supports dynamic per-value TTLs so Google results never cache for 7 days", async () => {

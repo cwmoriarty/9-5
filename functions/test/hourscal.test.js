@@ -64,7 +64,7 @@ test("builds an .ics with weekly RRULEs, VTIMEZONE, GEO/Apple Maps card, color, 
     assert.match(ics, /^BEGIN:VCALENDAR\r\n/);
     assert.match(unfolded, /NAME:Beverly Bootstraps Thrift Shop — Hours\r\n/);
     assert.match(unfolded, /X-WR-CALNAME:Beverly Bootstraps Thrift Shop — Hours\r\n/);
-    assert.match(unfolded, /COLOR:#2d6a4f\r\n/);
+    assert.match(unfolded, /COLOR:seagreen\r\n/);
     assert.match(unfolded, /X-APPLE-CALENDAR-COLOR:#2D6A4F\r\n/);
     assert.match(unfolded, /SOURCE;VALUE=URI:https:\/\/9-5\.app\/hours\/ChIJ123\.ics\r\n/);
     assert.match(unfolded, /BEGIN:VTIMEZONE\r\nTZID:America\/New_York\r\n/);
@@ -74,11 +74,15 @@ test("builds an .ics with weekly RRULEs, VTIMEZONE, GEO/Apple Maps card, color, 
     assert.match(unfolded, /GEO:42\.551700;-70\.883200\r\n/);
     assert.match(unfolded, /X-APPLE-STRUCTURED-LOCATION;VALUE=URI;X-ADDRESS="198 Rantoul St, Beverly, MA 01915";X-APPLE-RADIUS=72;X-TITLE="Beverly Bootstraps Thrift Shop":geo:42\.551700,-70\.883200\r\n/);
     assert.match(unfolded, /https:\/\/maps\.apple\.com\/\?ll=42\.551700\\,-70\.883200/);
-    assert.match(ics, /DTSTART;TZID=America\/New_York:20261130T093000\r\n/);
-    assert.match(ics, /DTEND;TZID=America\/New_York:20261130T180000\r\n/);
+    // Stable Jan-1 year anchor + DURATION (immune to DST transition duration corruption) + Outlook Free status
+    assert.match(ics, /DTSTART;TZID=America\/New_York:20260101T093000\r\n/);
+    assert.match(ics, /DURATION:PT8H30M\r\n/);
+    assert.match(ics, /SEQUENCE:1\r\n/);
     assert.match(ics, /RRULE:FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR\r\n/);
-    assert.match(ics, /DTSTART;TZID=America\/New_York:20261205T100000\r\n/);
+    assert.match(ics, /DTSTART;TZID=America\/New_York:20260103T100000\r\n/);
+    assert.match(ics, /DURATION:PT7H\r\n/);
     assert.match(ics, /RRULE:FREQ=WEEKLY;BYDAY=SA\r\n/);
+    assert.match(ics, /X-MICROSOFT-CDO-BUSYSTATUS:FREE\r\n/);
     assert.match(unfolded, /LOCATION:198 Rantoul St\\, Beverly\\, MA 01915\r\n/);
     assert.match(unfolded, /Holiday and long-weekend hours may differ/i);
     assert.match(unfolded, /https:\/\/9-5\.app\/\?name=Beverly\+Bootstraps&place=ChIJ123/);
@@ -89,10 +93,11 @@ test("builds an .ics with weekly RRULEs, VTIMEZONE, GEO/Apple Maps card, color, 
     }
 });
 
-test("buildVtimezone handles DST, non-DST, half-hour, and UTC zones and formatCompactWeek summarizes hours", () => {
+test("buildVtimezone handles DST, non-DST, abolished-DST, lunar DST, half-hour, and UTC zones", () => {
     assert.deepEqual(HC.buildVtimezone("UTC", 2026), []);
     const kolkata = HC.buildVtimezone("Asia/Kolkata", 2026).join("\n");
     assert.match(kolkata, /TZOFFSETFROM:\+0530\nTZOFFSETTO:\+0530/);
+    assert.match(kolkata, /TZNAME:GMT\+5:30/);
     const london = HC.buildVtimezone("Europe/London", 2026).join("\n");
     assert.match(london, /BYMONTH=3;BYDAY=-1SU/);
     assert.match(london, /BYMONTH=10;BYDAY=-1SU/);
@@ -103,6 +108,14 @@ test("buildVtimezone handles DST, non-DST, half-hour, and UTC zones and formatCo
     const syd2027 = HC.buildVtimezone("Australia/Sydney", 2027).join("\n");
     assert.match(syd2027, /BEGIN:STANDARD\nDTSTART:20260405T030000/);
     assert.match(syd2027, /BEGIN:DAYLIGHT\nDTSTART:20261004T020000/);
+    // Abolished-DST zones (e.g. America/Vancouver 2026/2027) must never emit an unpaired recurring DAYLIGHT block
+    const van2027 = HC.buildVtimezone("America/Vancouver", 2027).join("\n");
+    assert.match(van2027, /BEGIN:STANDARD/);
+    assert.doesNotMatch(van2027, /RRULE:/);
+    // Lunar DST zone (Africa/Casablanca) emits explicit non-recurring transitions rather than broken Gregorian RRULE
+    const casa2026 = HC.buildVtimezone("Africa/Casablanca", 2026).join("\n");
+    assert.match(casa2026, /BEGIN:STANDARD/);
+    assert.doesNotMatch(casa2026, /RRULE:/);
     assert.equal(HC.formatCompactWeek(HC.parseWeek(BEVERLY).days), "Mon–Fri 9:30 AM–6 PM · Sat 10 AM–5 PM · Sun Closed");
 });
 
@@ -126,6 +139,9 @@ test("US holiday calculator (with observed dates) and ICS holiday EXDATE + Close
     assert.equal(HC.holidayOnDateKey("2026-04-06", "uk")?.name, "Easter Monday");
     assert.equal(HC.holidayOnDateKey("2026-05-04", "uk")?.name, "Early May Bank Holiday");
     assert.equal(HC.holidayOnDateKey("2026-12-28", "uk")?.name, "Boxing Day (Substitute)");
+    // When Christmas Day falls on Sunday (2033), Boxing Day stays Mon Dec 26 and Christmas Substitute lands Tue Dec 27!
+    assert.equal(HC.holidayOnDateKey("2033-12-26", "uk")?.name, "Boxing Day");
+    assert.equal(HC.holidayOnDateKey("2033-12-27", "uk")?.name, "Christmas Day (Substitute)");
     assert.equal(HC.holidayOnDateKey("2026-05-01", "eu")?.name, "Labour Day");
     assert.equal(HC.holidayOnDateKey("2026-05-14", "eu")?.name, "Ascension Day");
     assert.equal(HC.holidayOnDateKey("2026-05-25", "eu")?.name, "Whit Monday");
@@ -140,31 +156,43 @@ test("US holiday calculator (with observed dates) and ICS holiday EXDATE + Close
         holidays: "major",
     });
     const unfolded = icsMajor.replace(/\r\n /g, "");
-    // Christmas Day 2026 is Friday -> excluded from Mon-Fri shift & given a Closed all-day Free notice.
+    // Christmas Day 2026 is Friday -> excluded from Mon-Fri shift & given an all-day Free Holiday notice.
     assert.match(unfolded, /EXDATE;TZID=America\/New_York:20261225T093000\r\n/);
     assert.match(unfolded, /EXDATE;TZID=America\/New_York:20270101T093000\r\n/);
-    assert.match(unfolded, /DTSTART;VALUE=DATE:20261225\r\nDTEND;VALUE=DATE:20261226\r\nSUMMARY:Beverly Bootstraps Thrift Shop — Closed \(Christmas Day\)\r\n/);
-    // Independence Day 2027 is Sunday (already closed) -> no redundant Closed event.
+    assert.match(unfolded, /DTSTART;VALUE=DATE:20261225\r\nDTEND;VALUE=DATE:20261226\r\nSUMMARY:Beverly Bootstraps Thrift Shop — Holiday \(Christmas Day\)\r\n/);
+    assert.match(unfolded, /X-MICROSOFT-CDO-ALLDAYEVENT:TRUE\r\n/);
+    // Independence Day 2027 is Sunday (already closed) -> no redundant Holiday event.
     assert.doesNotMatch(unfolded, /DTSTART;VALUE=DATE:20270704/);
     for (const line of icsMajor.split("\r\n")) {
         assert.ok(Buffer.byteLength(line) <= 75, `line too long: ${line}`);
     }
 
-    // OSM PH modified holiday hours emit EXDATE + timed Holiday Hours event.
-    const icsMod = HC.buildIcs({
-        name: "Corner Bakery",
-        address: "10 Main St",
+    // OSM PH modified holiday hours infer regional holidays (Europe/London -> UK bank holidays, NOT US Thanksgiving!)
+    const icsLondonPh = HC.buildIcs({
+        name: "London Bookshop",
+        address: "10 Charing Cross Rd, London",
         days: HC.parseWeek(BEVERLY).days,
-        timeZone: "America/New_York",
-        key: "osm-node-1",
+        timeZone: "Europe/London",
+        key: "osm-node-99",
         now: NOW,
         publicHoliday: [{ start: 600, end: 840 }],
-    });
-    const unfoldedMod = icsMod.replace(/\r\n /g, "");
-    assert.match(unfoldedMod, /EXDATE;TZID=America\/New_York:20261225T093000\r\n/);
-    assert.match(unfoldedMod, /DTSTART;TZID=America\/New_York:20261225T100000\r\nDTEND;TZID=America\/New_York:20261225T140000\r\nSUMMARY:Corner Bakery — Holiday Hours \(Christmas Day\)\r\n/);
+    }).replace(/\r\n /g, "");
+    assert.match(icsLondonPh, /SUMMARY:London Bookshop — Holiday Hours \(Boxing Day \(Substitute\)\)\r\n/);
+    assert.doesNotMatch(icsLondonPh, /Thanksgiving/);
+    // Explicitly choosing holidays="uk" still preserves OSM PH modified hours
+    const icsLondonExplicit = HC.buildIcs({
+        name: "London Bookshop",
+        address: "10 Charing Cross Rd, London",
+        days: HC.parseWeek(BEVERLY).days,
+        timeZone: "Europe/London",
+        key: "osm-node-99",
+        now: NOW,
+        holidays: "uk",
+        publicHoliday: [{ start: 600, end: 840 }],
+    }).replace(/\r\n /g, "");
+    assert.match(icsLondonExplicit, /SUMMARY:London Bookshop — Holiday Hours \(Christmas Day\)\r\n/);
 
-    // Subscribing ON a holiday advances DTSTART to the next open non-holiday date so DTSTART never collides with EXDATE.
+    // Subscribing ON Christmas still keeps stable Jan 2 DTSTART (Jan 1 excluded), excludes Dec 25, and emits Dec 25 notice.
     const onXmas = HC.buildIcs({
         name: "Beverly Bootstraps Thrift Shop",
         address: "198 Rantoul St, Beverly, MA 01915",
@@ -174,10 +202,10 @@ test("US holiday calculator (with observed dates) and ICS holiday EXDATE + Close
         now: new Date("2026-12-25T15:00:00Z"),
         holidays: "major",
     }).replace(/\r\n /g, "");
-    assert.match(onXmas, /DTSTART;TZID=America\/New_York:20261228T093000\r\n/);
-    assert.doesNotMatch(onXmas, /EXDATE;TZID=America\/New_York:20261225T093000/);
+    assert.match(onXmas, /DTSTART;TZID=America\/New_York:20260102T093000\r\n/);
+    assert.match(onXmas, /EXDATE;TZID=America\/New_York:20261225T093000\r\n/);
     assert.match(onXmas, /EXDATE;TZID=America\/New_York:20270101T093000\r\n/);
-    assert.match(onXmas, /DTSTART;VALUE=DATE:20261225\r\nDTEND;VALUE=DATE:20261226\r\nSUMMARY:Beverly Bootstraps Thrift Shop — Closed \(Christmas Day\)\r\n/);
+    assert.match(onXmas, /DTSTART;VALUE=DATE:20261225\r\nDTEND;VALUE=DATE:20261226\r\nSUMMARY:Beverly Bootstraps Thrift Shop — Holiday \(Christmas Day\)\r\n/);
 
     // RFC 5545 §3.2.19: UTC uses trailing Z without TZID=UTC.
     const utcIcs = HC.buildIcs({
@@ -188,16 +216,27 @@ test("US holiday calculator (with observed dates) and ICS holiday EXDATE + Close
         holidays: "major",
     }).replace(/\r\n /g, "");
     assert.doesNotMatch(utcIcs, /TZID=UTC/);
-    assert.match(utcIcs, /DTSTART:20261130T093000Z\r\n/);
+    assert.match(utcIcs, /DTSTART:20260102T093000Z\r\n/);
     assert.match(utcIcs, /EXDATE:20261225T093000Z\r\n/);
 });
 
-test("overnight ranges end on the next day", () => {
+test("overnight ranges emit exact DURATION immune to DST and parse single-meridiem overnight strings", () => {
     const days = new Array(7).fill([]);
     days[5] = [{ start: 1080, end: 1560 }];
     const ics = HC.buildIcs({ name: "Bar", days, timeZone: "America/New_York", now: NOW });
-    assert.match(ics, /DTSTART;TZID=America\/New_York:20261204T180000/);
-    assert.match(ics, /DTEND;TZID=America\/New_York:20261205T020000/);
+    assert.match(ics, /DTSTART;TZID=America\/New_York:20260102T180000\r\n/);
+    assert.match(ics, /DURATION:PT8H\r\n/);
+    // Single-meridiem overnight strings & parenthetical annotations
+    assert.deepEqual(HC.parseDayHours("6–2 AM"), [{ start: 1080, end: 1560 }]);
+    assert.deepEqual(HC.parseDayHours("5 PM–12"), [{ start: 1020, end: 1440 }]);
+    assert.deepEqual(HC.parseDayHours("6 PM–2"), [{ start: 1080, end: 1560 }]);
+    assert.deepEqual(HC.parseDayHours("9 AM–5 PM (24 hours notice)"), [{ start: 540, end: 1020 }]);
+    assert.deepEqual(HC.parseDayHours("9 AM–5 PM (Closed for lunch 12–1 PM)"), [{ start: 540, end: 1020 }]);
+    // Additive comma vs overriding semicolon in OSM opening_hours
+    const addOsm = HC.parseOsmOpeningHoursFull("Mo-Fr 09:00-12:00, We 13:00-17:00");
+    assert.deepEqual(addOsm.days[3], [{ start: 540, end: 720 }, { start: 780, end: 1020 }]);
+    assert.equal(HC.parseOsmOpeningHoursFull("Mo-Fr 09:00-17:00; PH 10:00+"), null);
+    assert.equal(HC.parseOsmOpeningHoursFull("Mo-Fr 24:30-25:00"), null);
 });
 
 test("converts Places API periods", () => {
@@ -216,7 +255,20 @@ test("time zone helpers, NFC clean, hasOpenHours, and RFC 5545 non-empty fallbac
     assert.ok(HC.isValidTimeZone("America/New_York"));
     assert.ok(!HC.isValidTimeZone("Not/AZone"));
     assert.equal(HC.offsetToTimeZone(-300), "Etc/GMT+5");
-    assert.equal(HC.offsetToTimeZone(330), "UTC");
+    assert.equal(HC.offsetToTimeZone(330), "Asia/Kolkata");
+    assert.equal(HC.offsetToTimeZone(345), "Asia/Kathmandu");
+    assert.equal(HC.offsetToTimeZone(-210), "America/St_Johns");
+    assert.equal(HC.offsetToTimeZone(-780), "UTC");
+    // Multi-day Google Places periods split across days instead of leaving intermediate days closed
+    const multiDay = HC.periodsToDays([{ open: { day: 5, hour: 8, minute: 0 }, close: { day: 0, hour: 22, minute: 0 } }]);
+    assert.deepEqual(multiDay[5], [{ start: 480, end: 1440 }]);
+    assert.deepEqual(multiDay[6], [{ start: 0, end: 1440 }]);
+    assert.deepEqual(multiDay[0], [{ start: 0, end: 1320 }]);
+    // Equal open/close 24/7 period populates all 7 days
+    const eq247 = HC.periodsToDays([{ open: { day: 0, hour: 0, minute: 0 }, close: { day: 0, hour: 0, minute: 0 } }]);
+    assert.deepEqual(eq247[3], [{ start: 0, end: 1440 }]);
+    // Midnight-start overnight shift (0..1560) is NOT mislabeled Open 24 hours
+    assert.equal(HC.formatDay([{ start: 0, end: 1560 }]), "12 AM–2 AM");
     assert.equal(HC.clean("Atomic Cafe\u0301"), "Atomic Café");
     assert.equal(HC.hasOpenHours(new Array(7).fill(undefined)), false);
     assert.equal(HC.hasOpenHours(Array.from({ length: 7 }, () => [])), false);
