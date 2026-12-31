@@ -2,7 +2,7 @@ import {
     WEEKDAY_SHORT, WEEKDAY_LONG, SAMPLE_TEMPLATES,
     allDayLabel, timeWindow, gutterLabels, layoutDay,
     placeNow, addDays, openStatus, rangeLabel, longTime, shortTime, guessTimeZone,
-} from "./preview.mjs?v=12";
+} from "./preview.mjs?v=13";
 
 const HC = globalThis.HoursCal;
 const { parseOsmOpeningHoursFull: parseOsmHours, formatOsmAddress, googleSearchUrl } = HC;
@@ -178,19 +178,13 @@ function holidayPolicySummary(place = state.place) {
     const rule = activeHolidayRule(place);
     const nextStr = rule.mode ? nextHolidayLabel(rule.mode, place) : "";
     const suffix = nextStr ? ` · ${nextStr}` : "";
-    if (rule.mode && rule.ranges.length > 0) {
-        return `Holiday hours (${HC.formatDay(rule.ranges)}) on public holidays${suffix}`;
-    }
-    if (rule.mode === "major") return `Excludes 6 major US holidays${suffix}`;
-    if (rule.mode === "us") {
-        return rule.source === "osm"
-            ? `Uses OpenStreetMap US holiday rules${suffix}`
-            : `Excludes 11 US federal holidays${suffix}`;
-    }
-    if (rule.mode === "ca") return `Excludes Canada statutory holidays${suffix}`;
-    if (rule.mode === "uk") return `Excludes UK bank holidays${suffix}`;
-    if (rule.mode === "eu") return `Excludes EU public holidays${suffix}`;
-    return "Regular weekly hours — check holiday hours before going";
+    if (rule.mode && rule.ranges.length > 0) return `Holiday hours (${HC.formatDay(rule.ranges)})${suffix}`;
+    if (rule.mode === "major") return `US major holidays${suffix}`;
+    if (rule.mode === "us") return `US federal holidays${suffix}`;
+    if (rule.mode === "ca") return `Canada holidays${suffix}`;
+    if (rule.mode === "uk") return `UK bank holidays${suffix}`;
+    if (rule.mode === "eu") return `EU holidays${suffix}`;
+    return "Regular hours";
 }
 
 const SHORT_HOLIDAY_NAMES = {
@@ -328,8 +322,8 @@ function renderCalendar() {
             if (Array.isArray(ranges) && ranges.length === 0) cell.dataset.closed = "";
             if (notice && Array.isArray(ranges) && ranges.length > 0) {
                 cell.dataset.holiday = "notice";
-                cell.title = `${notice.name} — regular hours shown; check holiday hours before going`;
-                cell.append(`${label}*`, el("span", "visually-hidden", ` (${notice.name} — check holiday hours)`));
+                cell.title = notice.name;
+                cell.append(`${label}*`, el("span", "visually-hidden", ` (${notice.name})`));
             } else {
                 cell.textContent = label;
             }
@@ -904,15 +898,6 @@ function syncLinks() {
     const mapsLink = $("mapsLink");
     mapsLink.href = HC.sanitizeHttpsUrl(place.url) || googleSearchUrl(place.name, place.address);
     mapsLink.textContent = "Google Maps";
-    $("feedHint").textContent = !canAdd
-        ? (place.businessStatus === "CLOSED_PERMANENTLY"
-            ? "Permanently closed — no opening hours to add"
-            : place.businessStatus === "CLOSED_TEMPORARILY"
-                ? "Temporarily closed — no opening hours to add"
-                : "No opening hours listed yet — tap Enter hours to add them yourself")
-        : (isGoogleSourced(place)
-            ? `One-time .ics download · ${holidayPolicySummary(place)}`
-            : `Added as Free weekly events with address · ${holidayPolicySummary(place)}`);
 
     const bundleBtn = $("bundleAddBtn");
     if (bundleBtn) {
