@@ -158,3 +158,23 @@ test("signMapKitToken generates valid ES256 JWT verifiable with public key", () 
     }, sig);
     assert.equal(ok, true);
 });
+
+test("extractContactsFromHere extracts phone, website, and promotes IG/FB www entries", () => {
+    const { _test } = require("../index");
+    const contacts = _test.extractContactsFromHere([
+        {
+            phone: [{ value: "+19789220042" }],
+            www: [
+                { value: "https://www.atomicafe.com/" },
+                { value: "https://www.instagram.com/atomiccafebeverly/" },
+                { value: "https://www.facebook.com/atomicoffeeroasters/" },
+            ],
+        },
+    ]);
+    assert.deepEqual(contacts, {
+        phone: "+1 (978) 922-0042",
+        website: "https://www.atomicafe.com/",
+        instagram: "https://www.instagram.com/atomiccafebeverly/",
+        facebook: "https://www.facebook.com/atomicoffeeroasters/",
+    });
+});

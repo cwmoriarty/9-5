@@ -35,7 +35,7 @@ const PLACE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const GOOGLE_ID_RE = /^[A-Za-z0-9_-]{10,300}$/;
 const HERE_ID_RE = /^here:[A-Za-z0-9:_-]{8,240}$/;
 const OSM_ID_RE = /^osm-(node|way|relation)-(\d{1,18})$/;
-const DETAILS_FIELDS = "id,displayName,formattedAddress,location,businessStatus,regularOpeningHours,timeZone,utcOffsetMinutes,googleMapsUri";
+const DETAILS_FIELDS = "id,displayName,formattedAddress,location,businessStatus,regularOpeningHours,timeZone,utcOffsetMinutes,googleMapsUri,nationalPhoneNumber,internationalPhoneNumber,websiteUri";
 const IS_EMULATOR = process.env.FUNCTIONS_EMULATOR === "true";
 
 const ALLOWED_ORIGINS = new Set([
@@ -245,6 +245,7 @@ async function lookupOsmPlace({ name, lat, lng }) {
         const eLat = el.lat ?? el.center?.lat;
         const eLng = el.lon ?? el.center?.lon;
         const url = googleSearchUrl(elName, address);
+        const contacts = HC.extractContactsFromOsmTags(el.tags);
         const pLat = Number.isFinite(eLat) ? eLat : null;
         const pLng = Number.isFinite(eLng) ? eLng : null;
         const timeZone = inferTimeZoneFromCoords(pLat ?? lat, pLng ?? lng);
@@ -254,6 +255,8 @@ async function lookupOsmPlace({ name, lat, lng }) {
             name: elName,
             address,
             url,
+            ...contacts,
+            contactVer: 1,
             lat: pLat,
             lng: pLng,
             timeZone,
@@ -266,6 +269,8 @@ async function lookupOsmPlace({ name, lat, lng }) {
             name: elName,
             address,
             url,
+            ...contacts,
+            contactVer: 1,
             lat: pLat,
             lng: pLng,
             timeZone,
@@ -300,11 +305,14 @@ async function getOsmDetailsById(osmId, timeZone = "UTC") {
         const eLng = el.lon ?? el.center?.lon;
         const pLat = Number.isFinite(eLat) ? eLat : null;
         const pLng = Number.isFinite(eLng) ? eLng : null;
+        const contacts = HC.extractContactsFromOsmTags(el.tags);
         return {
             id: osmId,
             name,
             address,
             url: googleSearchUrl(name, address),
+            ...contacts,
+            contactVer: 1,
             lat: pLat,
             lng: pLng,
             timeZone: inferTimeZoneFromCoords(pLat, pLng),
@@ -324,6 +332,28 @@ async function getOsmDetailsById(osmId, timeZone = "UTC") {
 
 // ---------- Tier 2: HERE Places API (30k/mo free, $0.88/1k after) ----------
 
+function extractContactsFromHere(contacts) {
+    let phone = "";
+    const wwwUrls = [];
+    for (const block of Array.isArray(contacts) ? contacts : []) {
+        if (!block || typeof block !== "object") continue;
+        if (!phone) {
+            for (const list of [block.phone, block.mobile]) {
+                for (const entry of Array.isArray(list) ? list : []) {
+                    const p = HC.formatPhoneDisplay(entry?.value || "");
+                    if (p) { phone = p; break; }
+                }
+                if (phone) break;
+            }
+        }
+        for (const entry of Array.isArray(block.www) ? block.www : []) {
+            if (typeof entry?.value === "string" && entry.value.trim()) wwwUrls.push(entry.value.trim());
+        }
+    }
+    const { website, instagram, facebook } = HC.classifyContactUrls(wwwUrls);
+    return { phone, website, instagram, facebook };
+}
+
 function hereItemToModel(item) {
     const days = parseHereOpeningHours(item.openingHours);
     if (!days) return null;
@@ -335,12 +365,15 @@ function hereItemToModel(item) {
         ? item.timeZone.name
         : inferTimeZoneFromCoords(pLat, pLng);
     const utcOffsetMinutes = parseUtcOffsetString(item.timeZone?.utcOffset);
+    const contacts = extractContactsFromHere(item.contacts);
     return {
         feedId: HERE_ID_RE.test(item.id || "") ? item.id : "",
         placeId: HERE_ID_RE.test(item.id || "") ? item.id : "",
         name,
         address,
         url: googleSearchUrl(name, address),
+        ...contacts,
+        contactVer: 1,
         lat: Number.isFinite(pLat) ? pLat : null,
         lng: Number.isFinite(pLng) ? pLng : null,
         timeZone: tzName,
@@ -416,6 +449,11 @@ async function lookupHerePlace({ name, address, lat, lng, nearLat = NaN, nearLng
                     name: model.name,
                     address: model.address,
                     url: model.url,
+                    phone: model.phone || "",
+                    website: model.website || "",
+                    instagram: model.instagram || "",
+                    facebook: model.facebook || "",
+                    contactVer: 1,
                     lat: model.lat,
                     lng: model.lng,
                     timeZone: model.timeZone || HC.offsetToTimeZone(model.utcOffsetMinutes),
@@ -453,11 +491,14 @@ function getHereDetailsById(hereId) {
         const days = parseHereOpeningHours(item.openingHours) || new Array(7).fill(undefined);
         const pLat = item.position?.lat;
         const pLng = item.position?.lng;
+        const contacts = extractContactsFromHere(item.contacts);
         return {
             id: hereId,
             name,
             address,
             url: googleSearchUrl(name, address),
+            ...contacts,
+            contactVer: 1,
             lat: Number.isFinite(pLat) ? pLat : null,
             lng: Number.isFinite(pLng) ? pLng : null,
             timeZone,
@@ -535,12 +576,19 @@ function googlePlaceToWaterfallModel(place) {
         : HC.periodsToDays(place.regularOpeningHours?.periods);
     const gLat = place.location?.latitude;
     const gLng = place.location?.longitude;
+    const phone = HC.formatPhoneDisplay(place.nationalPhoneNumber || place.internationalPhoneNumber || "");
+    const urls = HC.classifyContactUrls(place.websiteUri || "");
     return {
         feedId: place.id,
         placeId: place.id,
         name,
         address,
         url: place.googleMapsUri || googleSearchUrl(name, address),
+        phone,
+        website: urls.website,
+        instagram: urls.instagram,
+        facebook: urls.facebook,
+        contactVer: 1,
         lat: Number.isFinite(gLat) ? gLat : null,
         lng: Number.isFinite(gLng) ? gLng : null,
         timeZone,
@@ -610,6 +658,11 @@ function detailsModelToWaterfall(m) {
         name: m.name,
         address: m.address,
         url: m.url,
+        phone: m.phone || "",
+        website: m.website || "",
+        instagram: m.instagram || "",
+        facebook: m.facebook || "",
+        contactVer: m.contactVer || 1,
         lat: Number.isFinite(m.lat) ? m.lat : null,
         lng: Number.isFinite(m.lng) ? m.lng : null,
         timeZone: m.timeZone && m.timeZone !== "UTC" ? m.timeZone : "",
@@ -653,6 +706,10 @@ function modelToIcs(model, { now = new Date(), holidays = "" } = {}) {
         name: model.name,
         address: model.address,
         url: model.url,
+        phone: model.phone,
+        website: model.website,
+        instagram: model.instagram,
+        facebook: model.facebook,
         siteUrl: sitePlaceUrl(model.name, id),
         feedUrl,
         lat: model.lat,
@@ -864,6 +921,10 @@ exports.hours = onRequest(
                         name: m.name,
                         address: m.address,
                         url: m.url,
+                        phone: m.phone,
+                        website: m.website,
+                        instagram: m.instagram,
+                        facebook: m.facebook,
                         siteUrl: sitePlaceUrl(m.name, m.id || m.placeId || ""),
                         lat: m.lat,
                         lng: m.lng,
@@ -944,4 +1005,4 @@ exports.hours = onRequest(
     },
 );
 
-exports._test = { detailsToIcs, nameMatches, hereTitleMatchesQuery, parseLatLng, isValidFeedId, parseBundleIds, sourceForPlaceId, clientIp, ALLOWED_RESOLVE_ORIGINS: ALLOWED_ORIGINS };
+exports._test = { detailsToIcs, extractContactsFromHere, nameMatches, hereTitleMatchesQuery, parseLatLng, isValidFeedId, parseBundleIds, sourceForPlaceId, clientIp, ALLOWED_RESOLVE_ORIGINS: ALLOWED_ORIGINS };

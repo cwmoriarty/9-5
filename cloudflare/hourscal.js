@@ -451,6 +451,399 @@
         }
     }
 
+    const PRIVATE_TLD_RE = /\.(?:local|internal|localhost|arpa|home|lan|corp|intranet|localdomain)$/i;
+    const IPV4_OR_NUM_HOST_RE = /^(?:\d{1,3}(?:\.\d{1,3}){1,3}|0x[0-9a-f]+|\d+)$/i;
+
+    /** Validate a public http(s) website URL (rejecting credentials, custom ports, IPs, and private hosts). */
+    function sanitizePublicWebUrl(value) {
+        if (!value || typeof value !== "string") return "";
+        let trimmed = value.trim();
+        if (!trimmed || trimmed.length > 500 || /[\x00-\x20\x7f]/.test(trimmed)) return "";
+        if (!/^https?:\/\//i.test(trimmed)) {
+            if (/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+(?:[/?#].*)?$/i.test(trimmed)) {
+                trimmed = `https://${trimmed}`;
+            } else {
+                return "";
+            }
+        }
+        try {
+            const u = new URL(trimmed);
+            if (u.protocol !== "https:" && u.protocol !== "http:") return "";
+            if (u.username || u.password) return "";
+            if (u.port && u.port !== "80" && u.port !== "443") return "";
+            const host = u.hostname.toLowerCase().replace(/\.$/, "");
+            if (!host || !host.includes(".") || host.includes(":") || host.includes("[") || host.length > 253) return "";
+            if (IPV4_OR_NUM_HOST_RE.test(host) || PRIVATE_TLD_RE.test(host)) return "";
+            return u.toString();
+        } catch {
+            return "";
+        }
+    }
+
+    /** Clean and validate a phone number string (7–15 ASCII digits, safe punctuation only). */
+    function sanitizePhone(value) {
+        if (!value || typeof value !== "string") return "";
+        let s = value.replace(/^tel:\s*/i, "");
+        try { s = decodeURIComponent(s); } catch { /* keep raw */ }
+        s = s
+            .replace(/[\x00-\x1f\x7f]/g, " ")
+            .replace(/[\u00a0\u2007\u2009\u202f]/g, " ")
+            .replace(/[\u2010-\u2015\u2212]/g, "-")
+            .replace(/\s+/g, " ")
+            .trim();
+        if (!s || s.length > 32 || !/^[+\d().\s-]+$/.test(s)) return "";
+        const digits = s.replace(/\D/g, "");
+        if (digits.length < 7 || digits.length > 15) return "";
+        return s;
+    }
+
+    /** Build a strict RFC 3966 tel: href (only optional leading + and 7–15 digits), or "". */
+    function sanitizeTelHref(value) {
+        const cleaned = sanitizePhone(value);
+        if (!cleaned) return "";
+        const hasPlus = cleaned.startsWith("+");
+        const digits = cleaned.replace(/\D/g, "");
+        return `tel:${hasPlus ? "+" : ""}${digits}`;
+    }
+
+    /** Format bare E.164/digit North American numbers cleanly while preserving already-formatted international strings. */
+    function formatPhoneDisplay(value) {
+        const cleaned = sanitizePhone(value);
+        if (!cleaned) return "";
+        const digits = cleaned.replace(/\D/g, "");
+        if (/^\+1\d{10}$/.test(cleaned)) {
+            return `+1 (${digits.slice(1, 4)}) ${digits.slice(4, 7)}-${digits.slice(7)}`;
+        }
+        if (/^\d{10}$/.test(cleaned)) {
+            return `(${digits.slice(0, 3)}) ${digits.slice(3, 6)}-${digits.slice(6)}`;
+        }
+        return cleaned;
+    }
+
+    const SOCIAL_TEMPLATE_HANDLES = new Set([
+        "instagram", "facebook", "meta", "wix", "squarespace", "shopify", "wordpress",
+        "godaddy", "weebly", "toasttab", "bentobox", "clover", "clovercommerce",
+        "squareup", "square", "webflow", "framer", "mailchimp", "constantcontact",
+        "linktree", "example", "username", "yourusername", "yourhandle", "yourpage",
+        "handle", "instagramhandle", "facebookpage", "shopifyplus", "wixstudio",
+    ]);
+
+    const IG_NON_PROFILE_SEGMENTS = new Set([
+        "p", "reel", "reels", "stories", "story", "explore", "accounts", "about",
+        "legal", "developer", "developers", "direct", "share", "sharer", "tv",
+        "tags", "locations", "oauth", "api", "static", "intent", "embed",
+        "embed.js", "graphql", "web", "challenge", "privacy", "terms", "help",
+        "press", "blog", "jobs", "download", "nametag", "ar", "directory",
+        "lite", "s", "a", "v1", "v2", "channel", "channels", "popular",
+        "session", "login", "signup", "emails", "safety",
+    ]);
+
+    const FB_NON_PROFILE_SEGMENTS = new Set([
+        "sharer", "sharer.php", "share", "share.php", "dialog", "plugins", "tr",
+        "2008", "fbml", "policy", "policies", "privacy", "terms", "legal",
+        "help", "login", "login.php", "reg", "recover", "r.php", "l.php", "flx",
+        "events", "watch", "marketplace", "gaming", "ads", "business", "hashtag",
+        "photo", "photo.php", "photos", "video", "video.php", "videos", "posts",
+        "permalink.php", "story.php", "groups", "settings", "notifications",
+        "messages", "ajax", "connect", "oauth", "home.php", "index.php", "me",
+        "search", "public", "directory", "unsupportedbrowser", "cookie", "cookies",
+        "bookmarks", "fundraisers", "reel", "reels", "stories", "notes", "pages",
+        "profile.php", "people", "p", "pg", "about", "careers", "developers",
+    ]);
+
+    const IG_HANDLE_RE = /^[A-Za-z0-9](?:[A-Za-z0-9._]{0,28}[A-Za-z0-9])?$/;
+    const FB_HANDLE_RE = /^[A-Za-z0-9._-]{3,80}$/;
+
+    function isInstagramHost(host) {
+        return host === "instagram.com" || host === "www.instagram.com" || host === "m.instagram.com" || host === "instagr.am" || host === "www.instagr.am";
+    }
+
+    function isFacebookHost(host) {
+        if (host === "facebook.com" || host === "fb.com" || host === "fb.me") return true;
+        return /^(?:www|m|mobile|web|business|touch|[a-z]{2}-[a-z]{2})\.(?:facebook|fb)\.com$/i.test(host)
+            || host === "www.fb.me";
+    }
+
+    /** Normalize an Instagram profile URL (or @handle when allowBareHandle is true) to https://www.instagram.com/<handle>/. */
+    function normalizeInstagramUrl(raw, { allowBareHandle = false } = {}) {
+        if (!raw || typeof raw !== "string") return "";
+        let s = raw.trim().replace(/[\x00-\x1f\x7f]/g, "");
+        if (!s || s.length > 300) return "";
+        if (allowBareHandle && !/^https?:\/\//i.test(s) && !/(?:instagram\.com|instagr\.am)\//i.test(s)) {
+            const handle = s.replace(/^@+/, "").replace(/\/+$/, "");
+            const low = handle.toLowerCase();
+            if (!IG_HANDLE_RE.test(handle) || handle.includes("..") || IG_NON_PROFILE_SEGMENTS.has(low) || SOCIAL_TEMPLATE_HANDLES.has(low)) {
+                return "";
+            }
+            return `https://www.instagram.com/${handle}/`;
+        }
+        if (!/^https?:\/\//i.test(s)) {
+            if (/^(?:(?:www|m)\.)?(?:instagram\.com|instagr\.am)\//i.test(s)) s = `https://${s}`;
+            else return "";
+        }
+        let u;
+        try { u = new URL(s); } catch { return ""; }
+        if (u.protocol !== "https:" && u.protocol !== "http:") return "";
+        if (!isInstagramHost(u.hostname.toLowerCase())) return "";
+        const segs = u.pathname.split("/").filter(Boolean);
+        if (!segs.length) return "";
+        let handle = segs[0].replace(/^@+/, "");
+        if (handle.toLowerCase() === "_u" && segs[1]) handle = segs[1].replace(/^@+/, "");
+        const low = handle.toLowerCase();
+        if (!IG_HANDLE_RE.test(handle) || handle.includes("..") || /\.(?:js|css|png|jpg|jpeg|svg|ico|php|html)$/i.test(handle)) return "";
+        if (IG_NON_PROFILE_SEGMENTS.has(low) || SOCIAL_TEMPLATE_HANDLES.has(low)) return "";
+        return `https://www.instagram.com/${handle}/`;
+    }
+
+    /** Normalize a Facebook Page/profile URL (or handle when allowBareHandle is true) to https://www.facebook.com/... */
+    function normalizeFacebookUrl(raw, { allowBareHandle = false } = {}) {
+        if (!raw || typeof raw !== "string") return "";
+        let s = raw.trim().replace(/[\x00-\x1f\x7f]/g, "");
+        if (!s || s.length > 350) return "";
+        if (allowBareHandle && !/^https?:\/\//i.test(s) && !/(?:facebook\.com|fb\.com|fb\.me)\//i.test(s)) {
+            const handle = s.replace(/^@+/, "").replace(/\/+$/, "");
+            const low = handle.toLowerCase();
+            if (!FB_HANDLE_RE.test(handle) || FB_NON_PROFILE_SEGMENTS.has(low) || SOCIAL_TEMPLATE_HANDLES.has(low)) {
+                return "";
+            }
+            return `https://www.facebook.com/${handle}/`;
+        }
+        if (!/^https?:\/\//i.test(s)) {
+            if (/^(?:(?:www|m|mobile|web|business)\.)?(?:facebook\.com|fb\.com|fb\.me)\//i.test(s)) s = `https://${s}`;
+            else return "";
+        }
+        let u;
+        try { u = new URL(s); } catch { return ""; }
+        if (u.protocol !== "https:" && u.protocol !== "http:") return "";
+        if (!isFacebookHost(u.hostname.toLowerCase())) return "";
+        const segs = u.pathname.split("/").filter(Boolean);
+        if (!segs.length) return "";
+        const first = segs[0].toLowerCase();
+        if (first === "profile.php") {
+            const id = (u.searchParams.get("id") || "").trim();
+            return /^\d{5,22}$/.test(id) ? `https://www.facebook.com/profile.php?id=${id}` : "";
+        }
+        if (first === "p" && segs[1] && /^[A-Za-z0-9._%-]{3,120}$/.test(segs[1])) {
+            const lowSlug = segs[1].toLowerCase();
+            if (SOCIAL_TEMPLATE_HANDLES.has(lowSlug)) return "";
+            return `https://www.facebook.com/p/${segs[1]}/`;
+        }
+        if (first === "pages" && segs.length >= 3) {
+            if (segs[1].toLowerCase() === "category" && segs.length >= 4 && /^[A-Za-z0-9._%-]{2,120}$/.test(segs[3])) {
+                return `https://www.facebook.com/pages/category/${segs[2]}/${segs[3]}/`;
+            }
+            if (/^[A-Za-z0-9._%-]{2,120}$/.test(segs[1]) && /^\d{5,22}$/.test(segs[2])) {
+                return `https://www.facebook.com/pages/${segs[1]}/${segs[2]}/`;
+            }
+            return "";
+        }
+        if (first === "people" && segs.length >= 3 && /^[A-Za-z0-9._%-]{2,120}$/.test(segs[1]) && /^\d{5,22}$/.test(segs[2])) {
+            return `https://www.facebook.com/people/${segs[1]}/${segs[2]}/`;
+        }
+        if (first === "pg" && segs[1]) {
+            const h = segs[1];
+            const low = h.toLowerCase();
+            if (!FB_HANDLE_RE.test(h) || FB_NON_PROFILE_SEGMENTS.has(low) || SOCIAL_TEMPLATE_HANDLES.has(low)) return "";
+            return `https://www.facebook.com/${h}/`;
+        }
+        if (/^v\d+(?:\.\d+)?$/i.test(first) || /\.(?:php|js|css|png|jpg|jpeg|svg|ico|xml|html)$/i.test(first)) return "";
+        if (FB_NON_PROFILE_SEGMENTS.has(first) || SOCIAL_TEMPLATE_HANDLES.has(first)) return "";
+        if (!FB_HANDLE_RE.test(segs[0])) return "";
+        return `https://www.facebook.com/${segs[0]}/`;
+    }
+
+    /** Classify one or more website URLs into { website, instagram, facebook }. */
+    function classifyContactUrls(urls) {
+        let website = "";
+        let instagram = "";
+        let facebook = "";
+        for (const raw of Array.isArray(urls) ? urls : [urls]) {
+            if (!raw || typeof raw !== "string") continue;
+            const ig = normalizeInstagramUrl(raw);
+            if (ig) {
+                if (!instagram) instagram = ig;
+                continue;
+            }
+            const fb = normalizeFacebookUrl(raw);
+            if (fb) {
+                if (!facebook) facebook = fb;
+                continue;
+            }
+            const web = sanitizePublicWebUrl(raw);
+            if (web && !website) website = web;
+        }
+        return { website, instagram, facebook };
+    }
+
+    /** Extract clean phone, website, Instagram, and Facebook from OpenStreetMap tags. */
+    function extractContactsFromOsmTags(tags) {
+        if (!tags || typeof tags !== "object") return { phone: "", website: "", instagram: "", facebook: "" };
+        const phone = formatPhoneDisplay(
+            tags["contact:phone"] || tags.phone || tags["contact:mobile"] || tags.mobile || "",
+        );
+        const fromUrls = classifyContactUrls([
+            tags["contact:website"],
+            tags.website,
+            tags["contact:url"],
+            tags.url,
+        ]);
+        const instagram = normalizeInstagramUrl(tags["contact:instagram"] || tags.instagram || "", { allowBareHandle: true })
+            || fromUrls.instagram;
+        const facebook = normalizeFacebookUrl(tags["contact:facebook"] || tags.facebook || "", { allowBareHandle: true })
+            || fromUrls.facebook;
+        return {
+            phone,
+            website: fromUrls.website,
+            instagram,
+            facebook,
+        };
+    }
+
+    function scoreSocialCandidate(url, placeTokens) {
+        if (!placeTokens.length) return 0;
+        const low = url.toLowerCase();
+        let score = 0;
+        for (const tok of placeTokens) {
+            if (low.includes(tok)) score += tok.length;
+        }
+        return score;
+    }
+
+    function pickBestSocial(candidates, placeTokens) {
+        if (!candidates.length) return "";
+        const deduped = [...new Set(candidates)];
+        if (deduped.length === 1 || !placeTokens.length) return deduped[0];
+        let best = deduped[0];
+        let bestScore = scoreSocialCandidate(best, placeTokens);
+        for (let i = 1; i < deduped.length; i++) {
+            const sc = scoreSocialCandidate(deduped[i], placeTokens);
+            if (sc > bestScore) {
+                best = deduped[i];
+                bestScore = sc;
+            }
+        }
+        return best;
+    }
+
+    function collectJsonLdSignals(node, out, depth = 0) {
+        if (!node || depth > 6) return;
+        if (Array.isArray(node)) {
+            for (let i = 0; i < Math.min(node.length, 40); i++) collectJsonLdSignals(node[i], out, depth + 1);
+            return;
+        }
+        if (typeof node !== "object") return;
+        const sameAs = node.sameAs;
+        if (typeof sameAs === "string") out.sameAs.push(sameAs);
+        else if (Array.isArray(sameAs)) {
+            for (const s of sameAs.slice(0, 20)) if (typeof s === "string") out.sameAs.push(s);
+        }
+        const tel = node.telephone;
+        if (!out.phone) {
+            const rawTel = typeof tel === "string" ? tel : (Array.isArray(tel) && typeof tel[0] === "string" ? tel[0] : "");
+            const cleanTel = formatPhoneDisplay(rawTel);
+            if (cleanTel) out.phone = cleanTel;
+        }
+        if (node["@graph"]) collectJsonLdSignals(node["@graph"], out, depth + 1);
+        if (node.publisher) collectJsonLdSignals(node.publisher, out, depth + 1);
+        if (node.department) collectJsonLdSignals(node.department, out, depth + 1);
+        if (node.contactPoint) collectJsonLdSignals(node.contactPoint, out, depth + 1);
+    }
+
+    /**
+     * Extract official Instagram, Facebook, and fallback phone from bounded HTML (<= 256 KiB).
+     * Priority: (1) Schema.org JSON-LD sameAs/telephone, (2) <a>/<link> hrefs, (3) raw/escaped script URLs.
+     */
+    function extractSocialFromHtml(rawHtml, placeName = "") {
+        const html = String(rawHtml || "").slice(0, 262144);
+        if (!html) return { instagram: "", facebook: "", phone: "" };
+        const placeTokens = clean(placeName)
+            .toLowerCase()
+            .normalize("NFKD")
+            .replace(/[\u0300-\u036f]/g, "")
+            .replace(/[^a-z0-9]+/g, " ")
+            .trim()
+            .split(/\s+/)
+            .filter((t) => t.length >= 3 && t !== "the" && t !== "and" && t !== "cafe" && t !== "coffee" && t !== "shop" && t !== "store");
+
+        const ldSignals = { sameAs: [], phone: "" };
+        const ldRe = /<script\b[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]{1,65536}?)<\/script>/gi;
+        let ldMatch;
+        let ldCount = 0;
+        while ((ldMatch = ldRe.exec(html)) !== null && ldCount < 16) {
+            ldCount += 1;
+            try {
+                const parsed = JSON.parse(ldMatch[1].trim());
+                collectJsonLdSignals(parsed, ldSignals, 0);
+            } catch { /* ignore malformed JSON-LD */ }
+        }
+
+        const ldIg = [];
+        const ldFb = [];
+        for (const u of ldSignals.sameAs) {
+            const ig = normalizeInstagramUrl(u);
+            if (ig) ldIg.push(ig);
+            const fb = normalizeFacebookUrl(u);
+            if (fb) ldFb.push(fb);
+        }
+
+        const linkIg = [];
+        const linkFb = [];
+        let linkPhone = "";
+        const hrefRe = /<(?:a|link)\b[^>]{0,1000}\bhref\s*=\s*(?:"([^"<>]{4,350})"|'([^'<>]{4,350})')/gi;
+        let hm;
+        let linkCount = 0;
+        while ((hm = hrefRe.exec(html)) !== null && linkCount < 1500) {
+            linkCount += 1;
+            const rawHref = (hm[1] || hm[2] || "").replace(/&amp;/gi, "&").trim();
+            if (!rawHref) continue;
+            if (!linkPhone && /^tel:/i.test(rawHref)) {
+                const p = formatPhoneDisplay(rawHref);
+                if (p) linkPhone = p;
+                continue;
+            }
+            const low = rawHref.toLowerCase();
+            if (low.includes("instagram.com") || low.includes("instagr.am")) {
+                const ig = normalizeInstagramUrl(rawHref);
+                if (ig) linkIg.push(ig);
+            } else if (low.includes("facebook.com") || low.includes("fb.com") || low.includes("fb.me")) {
+                const fb = normalizeFacebookUrl(rawHref);
+                if (fb) linkFb.push(fb);
+            }
+        }
+
+        let instagram = pickBestSocial(ldIg, placeTokens) || pickBestSocial(linkIg, placeTokens);
+        let facebook = pickBestSocial(ldFb, placeTokens) || pickBestSocial(linkFb, placeTokens);
+        const phone = ldSignals.phone || linkPhone;
+
+        // Tier 3 fallback for SPA/JSON-hydrated pages (Wix/Squarespace/Next.js) where links live in inline JSON.
+        if (!instagram || !facebook) {
+            const rawIg = [];
+            const rawFb = [];
+            const rawUrlRe = /https?:(?:\\\/|\\u002[fF]|\/){2}(?:[a-z0-9-]+\.)?(?:instagram\.com|instagr\.am|facebook\.com|fb\.com|fb\.me)(?:\\\/|\\u002[fF]|\/)(?:\\\/|\\u002[fF]|[^\s"'<>\\){}\]]){1,220}/gi;
+            let rm;
+            let rawCount = 0;
+            while ((rm = rawUrlRe.exec(html)) !== null && rawCount < 200) {
+                rawCount += 1;
+                const candidate = rm[0]
+                    .replace(/\\\//g, "/")
+                    .replace(/\\u002[fF]/g, "/")
+                    .replace(/&amp;/gi, "&");
+                if (!instagram) {
+                    const ig = normalizeInstagramUrl(candidate);
+                    if (ig) rawIg.push(ig);
+                }
+                if (!facebook) {
+                    const fb = normalizeFacebookUrl(candidate);
+                    if (fb) rawFb.push(fb);
+                }
+            }
+            if (!instagram) instagram = pickBestSocial(rawIg, placeTokens);
+            if (!facebook) facebook = pickBestSocial(rawFb, placeTokens);
+        }
+
+        return { instagram, facebook, phone };
+    }
+
     const FRACTIONAL_OFFSET_TZ = {
         "-210": "America/St_Johns",
         "-150": "America/St_Johns",
@@ -1053,6 +1446,10 @@
         const address = clean(opts.address).slice(0, 240);
         const safeUrl = sanitizeHttpsUrl(opts.url);
         const safeSiteUrl = sanitizeHttpsUrl(opts.siteUrl);
+        const safePhone = formatPhoneDisplay(opts.phone);
+        const safeWebsite = sanitizePublicWebUrl(opts.website);
+        const safeInstagram = normalizeInstagramUrl(opts.instagram);
+        const safeFacebook = normalizeFacebookUrl(opts.facebook);
         const hasFeed = Boolean(sanitizeHttpsUrl(opts.feedUrl));
         const lat = Number(opts.lat);
         const lng = Number(opts.lng);
@@ -1103,6 +1500,12 @@
             holidayPolicyNote += " Downloaded files include ~13 months of holiday dates; subscribe via feed URL for automatic yearly updates.";
         }
 
+        const contactLines = [
+            ...(safePhone ? [`Phone: ${safePhone}`] : []),
+            ...(safeInstagram ? [`Instagram: ${safeInstagram}`] : []),
+            ...(safeFacebook ? [`Facebook: ${safeFacebook}`] : []),
+            ...(safeWebsite ? [`Website: ${safeWebsite}`] : []),
+        ];
         const weekLines = formatWeek(opts.days);
         const escapedDescTail = escapeText([
             "Shown as Free on your calendar (does not block your schedule).",
@@ -1111,6 +1514,7 @@
             ...weekLines,
             "",
             holidayPolicyNote,
+            ...(contactLines.length ? ["", ...contactLines] : []),
             ...(appleMapsUrl || safeUrl || safeSiteUrl ? [""] : []),
             ...(appleMapsUrl ? [`Apple Maps: ${appleMapsUrl}`] : []),
             ...(safeUrl ? [`Google Maps: ${safeUrl}`] : []),
@@ -1405,6 +1809,15 @@
         buildVtimezone,
         isValidTimeZone,
         sanitizeHttpsUrl,
+        sanitizePublicWebUrl,
+        sanitizePhone,
+        sanitizeTelHref,
+        formatPhoneDisplay,
+        normalizeInstagramUrl,
+        normalizeFacebookUrl,
+        classifyContactUrls,
+        extractContactsFromOsmTags,
+        extractSocialFromHtml,
         offsetToTimeZone,
         isHolidayMode,
         holidaysForYear,

@@ -2,7 +2,7 @@ import {
     WEEKDAY_SHORT, WEEKDAY_LONG, SAMPLE_TEMPLATES,
     allDayLabel, timeWindow, gutterLabels, layoutDay,
     placeNow, addDays, openStatus, rangeLabel, longTime, shortTime, guessTimeZone,
-} from "./preview.mjs?v=13";
+} from "./preview.mjs?v=14";
 
 const HC = globalThis.HoursCal;
 const { parseOsmOpeningHoursFull: parseOsmHours, formatOsmAddress, googleSearchUrl } = HC;
@@ -16,7 +16,7 @@ const CONFIG = {
 };
 const GOOGLE_IMPORT_URL = "https://calendar.google.com/calendar/r/settings/export";
 const STORAGE_KEY = "hours_prefs_v1";
-const PLACE_CACHE_KEY = "hours_place_cache_v2";
+const PLACE_CACHE_KEY = "hours_place_cache_v3";
 const VISIBLE_DAYS = 7;
 const MAX_OFFSET = 21; // 4 weeks total (current + 3 ahead)
 const PLACE_ID_RE = HC.isValidFeedId;
@@ -43,6 +43,12 @@ const SAMPLE_PLACE = {
     name: "Atomic Cafe",
     address: "265 Cabot St, Beverly, MA 01915",
     url: googleSearchUrl("Atomic Cafe", "265 Cabot St, Beverly, MA 01915"),
+    phone: "+1 (978) 922-0042",
+    website: "https://www.atomicafe.com/",
+    instagram: "https://www.instagram.com/atomiccafebeverly/",
+    facebook: "",
+    contactVer: 1,
+    socialChecked: 1,
     lat: 42.55035,
     lng: -70.87764,
     timeZone: "America/New_York",
@@ -587,11 +593,162 @@ function renderStatus(now) {
     }
 
     // Weekly table (Monday first) + mobile compact summary.
+    renderPlaceContacts(place);
     renderHoursRows($("weekHours"), place.days, { rowClass: "week-hours-row", todayWeekday: now.weekday });
     const compactEl = $("weekHoursCompact");
     if (compactEl) {
         compactEl.textContent = HC.formatCompactWeek(place.days) || "Hours not listed";
     }
+}
+
+function normalizedPlaceContacts(place = state.place) {
+    const phoneDisplay = HC.formatPhoneDisplay(place?.phone || "");
+    const telHref = HC.sanitizeTelHref(phoneDisplay);
+    const instagram = HC.normalizeInstagramUrl(place?.instagram || "");
+    const facebook = HC.normalizeFacebookUrl(place?.facebook || "");
+    const website = HC.sanitizePublicWebUrl(place?.website || "");
+    return { phoneDisplay, telHref, instagram, facebook, website };
+}
+
+function renderInspectorContacts(place = state.place) {
+    const wrap = $("inspectorContacts");
+    if (!wrap) return;
+    const { phoneDisplay, telHref, instagram, facebook, website } = normalizedPlaceContacts(place);
+    wrap.replaceChildren();
+    const addLink = (href, label, external) => {
+        const a = el("a", "contact-link", label);
+        a.href = href;
+        if (external) {
+            a.target = "_blank";
+            a.rel = "noopener";
+        }
+        wrap.append(a);
+    };
+    if (telHref) addLink(telHref, phoneDisplay, false);
+    if (instagram) addLink(instagram, "Instagram", true);
+    if (facebook) addLink(facebook, "Facebook", true);
+    if (website) addLink(website, "Website", true);
+    wrap.hidden = wrap.children.length === 0;
+}
+
+function renderPlaceContacts(place = state.place) {
+    const bar = $("placeContacts");
+    if (!bar) return;
+    const { phoneDisplay, telHref, instagram, facebook, website } = normalizedPlaceContacts(place);
+
+    const phoneLink = $("placePhoneLink");
+    if (telHref) {
+        phoneLink.href = telHref;
+        $("placePhoneText").textContent = phoneDisplay;
+        phoneLink.hidden = false;
+    } else {
+        phoneLink.href = "";
+        phoneLink.hidden = true;
+    }
+
+    const igLink = $("placeIgLink");
+    if (instagram) {
+        igLink.href = instagram;
+        igLink.hidden = false;
+    } else {
+        igLink.href = "";
+        igLink.hidden = true;
+    }
+
+    const fbLink = $("placeFbLink");
+    if (facebook) {
+        fbLink.href = facebook;
+        fbLink.hidden = false;
+    } else {
+        fbLink.href = "";
+        fbLink.hidden = true;
+    }
+
+    const webLink = $("placeWebLink");
+    if (website) {
+        webLink.href = website;
+        webLink.hidden = false;
+    } else {
+        webLink.href = "";
+        webLink.hidden = true;
+    }
+
+    bar.hidden = !(telHref || instagram || facebook || website);
+    if ($("eventInspector")?.open && state.place === place) {
+        renderInspectorContacts(place);
+    }
+}
+
+const inFlightSocialFetch = new Map();
+
+function hydratePlaceSocial(place) {
+    if (!place || place.socialChecked) return;
+    const base = HC.sanitizeHttpsUrl(CONFIG.backendUrl).replace(/\/+$/, "");
+    if (!base) return;
+    const c = normalizedPlaceContacts(place);
+    if (c.instagram && c.facebook && c.telHref) {
+        place.socialChecked = 1;
+        return;
+    }
+    if (place.contactVer === 1 && !c.website) {
+        place.socialChecked = 1;
+        return;
+    }
+    const qs = new URLSearchParams();
+    let reqKey = "";
+    if (place.placeId && PLACE_ID_RE(place.placeId) && !isGoogleSourced(place)) {
+        qs.set("placeId", place.placeId);
+        reqKey = `pid:${place.placeId}`;
+    } else if (place.socialToken) {
+        qs.set("st", place.socialToken);
+        reqKey = `st:${c.website || place.socialToken.slice(0, 32)}`;
+    } else {
+        return;
+    }
+
+    let req = inFlightSocialFetch.get(reqKey);
+    if (!req) {
+        req = (async () => {
+            const ctrl = new AbortController();
+            const timer = setTimeout(() => ctrl.abort(), 5000);
+            try {
+                const res = await fetch(`${base}/hours/social?${qs}`, { signal: ctrl.signal });
+                if (!res.ok) return null;
+                return await res.json();
+            } catch {
+                return null;
+            } finally {
+                clearTimeout(timer);
+            }
+        })();
+        inFlightSocialFetch.set(reqKey, req);
+        req.finally(() => inFlightSocialFetch.delete(reqKey));
+    }
+
+    req.then((data) => {
+        place.socialChecked = 1;
+        if (!data) return;
+        let changed = false;
+        const nextPhone = HC.formatPhoneDisplay(data.phone || "");
+        const nextWeb = HC.sanitizePublicWebUrl(data.website || "");
+        const nextIg = HC.normalizeInstagramUrl(data.instagram || "");
+        const nextFb = HC.normalizeFacebookUrl(data.facebook || "");
+        if (!place.phone && nextPhone) { place.phone = nextPhone; changed = true; }
+        if (!place.website && nextWeb) { place.website = nextWeb; changed = true; }
+        if (!place.instagram && nextIg) { place.instagram = nextIg; changed = true; }
+        if (!place.facebook && nextFb) { place.facebook = nextFb; changed = true; }
+        if (place.placeId && !isGoogleSourced(place)) {
+            putCachedPlace([
+                `pid:${place.placeId}`,
+                Number.isFinite(place.lat) && Number.isFinite(place.lng)
+                    ? placeQueryCacheKey({ name: place.name, lat: place.lat, lng: place.lng })
+                    : "",
+            ], place, true);
+        }
+        if (changed && state.place === place) {
+            renderPlaceContacts(place);
+        }
+    });
 }
 
 let lastInspectorTrigger = null;
@@ -622,6 +779,7 @@ function openInspector(date, block) {
         $("inspectorLoc").textContent = "";
         locRow.hidden = true;
     }
+    renderInspectorContacts(place);
     renderHoursRows($("inspectorDesc"), place.days, { rowClass: "inspector-hours-row" });
     $("inspectorHoliday").textContent = holidayPolicySummary(place);
     const inspector = $("eventInspector");
@@ -814,6 +972,10 @@ function buildIcsText() {
         name: place.name,
         address: place.address,
         url: place.url,
+        phone: place.phone,
+        website: place.website,
+        instagram: place.instagram,
+        facebook: place.facebook,
         siteUrl: location.href,
         feedUrl: feed?.https || "",
         lat: place.lat,
@@ -1337,6 +1499,7 @@ function setPlace(place) {
     syncUrl(place);
     syncLinks();
     renderCalendar();
+    hydratePlaceSocial(place);
 
     // If hours came directly from OSM without an ID and we have a feed backend, quietly resolve
     // the Place ID in the background so webcal:// subscriptions work too.
@@ -1356,6 +1519,7 @@ function setPlace(place) {
                     savePrefs({ placeId: d.placeId });
                     syncUrl(place);
                     syncLinks();
+                    hydratePlaceSocial(place);
                 }
             })
             .catch(() => { /* keep .ics download fallback */ });
@@ -1538,6 +1702,13 @@ async function fetchBackendPlace({ name = "", address = "", lat, lng, nearLat, n
             address: d.address || address || "",
             businessStatus: d.businessStatus || "",
             url: d.url || googleSearchUrl(d.name || name, d.address || address),
+            phone: HC.formatPhoneDisplay(d.phone || ""),
+            website: HC.sanitizePublicWebUrl(d.website || ""),
+            instagram: HC.normalizeInstagramUrl(d.instagram || ""),
+            facebook: HC.normalizeFacebookUrl(d.facebook || ""),
+            contactVer: d.contactVer || 0,
+            socialChecked: d.socialChecked || 0,
+            ...(d.socialToken ? { socialToken: d.socialToken } : {}),
             lat: Number.isFinite(d.lat) ? d.lat : lat,
             lng: Number.isFinite(d.lng) ? d.lng : lng,
             timeZone: HC.isValidTimeZone(d.timeZone) ? d.timeZone : "",
@@ -1585,6 +1756,8 @@ function showPending(name) {
     if (name && name !== "place") $("placeLabel").textContent = name;
     $("placeSubline").textContent = "Loading hours…";
     $("placeLocalTime").hidden = true;
+    const contacts = $("placeContacts");
+    if (contacts) contacts.hidden = true;
     $("weekHours").replaceChildren();
     const compact = $("weekHoursCompact");
     if (compact) compact.textContent = "Loading hours…";
@@ -1649,6 +1822,11 @@ async function selectCandidate(item, { pan = true } = {}) {
             name: item.name,
             address: item.address,
             url: googleSearchUrl(item.name, item.address),
+            phone: item.phone || "",
+            website: item.website || "",
+            instagram: item.instagram || "",
+            facebook: item.facebook || "",
+            contactVer: 1,
             lat: item.lat,
             lng: item.lng,
             utcOffsetMinutes: null,
@@ -1671,7 +1849,13 @@ async function selectCandidate(item, { pan = true } = {}) {
     });
     if (stale()) return false;
     if (backendRes.ok && backendRes.model) {
-        const backendHit = backendRes.model;
+        const backendHit = {
+            ...backendRes.model,
+            phone: backendRes.model.phone || item.phone || "",
+            website: backendRes.model.website || item.website || "",
+            instagram: backendRes.model.instagram || item.instagram || "",
+            facebook: backendRes.model.facebook || item.facebook || "",
+        };
         if (Number.isFinite(backendHit.lat) && Number.isFinite(backendHit.lng)) {
             focusPin(backendHit.lat, backendHit.lng, pan && !Number.isFinite(item.lat));
         }
@@ -1688,6 +1872,10 @@ async function selectCandidate(item, { pan = true } = {}) {
         name: item.name,
         address: item.address,
         url: googleSearchUrl(item.name, item.address),
+        phone: item.phone || "",
+        website: item.website || "",
+        instagram: item.instagram || "",
+        facebook: item.facebook || "",
         lat: item.lat,
         lng: item.lng,
         utcOffsetMinutes: null,
@@ -1711,11 +1899,13 @@ function elementToOsmItem(raw) {
     const lat = raw.lat ?? raw.center?.lat;
     const lng = raw.lon ?? raw.center?.lon;
     const type = raw.type || "node";
+    const contacts = HC.extractContactsFromOsmTags(tags);
     return {
         osmKey: `${type}/${raw.id}`,
         name: tags.name,
         address: formatOsmAddress(tags),
         openingHours: tags.opening_hours || "",
+        ...contacts,
         lat,
         lng,
     };
@@ -1810,11 +2000,13 @@ async function selectAtMapPoint(lat, lng) {
                 const city = addr.city || addr.town || addr.village || "";
                 const rLat = Number(r.lat);
                 const rLng = Number(r.lon);
+                const contacts = HC.extractContactsFromOsmTags(r.extratags);
                 candidates.push({
                     osmKey: `${r.osm_type}/${r.osm_id}`,
                     name: r.name,
                     address: [street, city, addr.state, addr.postcode].filter(Boolean).join(", "),
                     openingHours: r.extratags?.opening_hours || "",
+                    ...contacts,
                     lat: Number.isFinite(rLat) ? rLat : lat,
                     lng: Number.isFinite(rLng) ? rLng : lng,
                     dist: Number.isFinite(rLat) ? distanceMeters(lat, lng, rLat, rLng) : 0,
@@ -2077,9 +2269,12 @@ function searchAppleNearbyPois(lat, lng, maxDistMeters) {
                         const pLat = p.coordinate?.latitude;
                         const pLng = p.coordinate?.longitude;
                         if (!p.name || !Number.isFinite(pLat) || !Number.isFinite(pLng)) return null;
+                        const urls = HC.classifyContactUrls(Array.isArray(p.urls) ? p.urls : [p.url || ""]);
                         return {
                             name: p.name,
                             address: p.formattedAddress || "",
+                            phone: HC.formatPhoneDisplay(p.telephone || ""),
+                            ...urls,
                             lat: pLat,
                             lng: pLng,
                             dist: distanceMeters(lat, lng, pLat, pLng),
@@ -2156,11 +2351,14 @@ function searchAppleCandidates(query, signal) {
             }
             finish(data.places.slice(0, 6).map((p) => {
                 const isArea = !p.pointOfInterestCategory && Boolean(p.locality || p.administrativeArea || p.postCode) && !p.thoroughfare;
+                const urls = HC.classifyContactUrls(Array.isArray(p.urls) ? p.urls : [p.url || ""]);
                 return {
                     applePlace: true,
                     isArea,
                     name: p.name || "Place",
                     address: p.formattedAddress || "",
+                    phone: HC.formatPhoneDisplay(p.telephone || ""),
+                    ...urls,
                     lat: p.coordinate?.latitude,
                     lng: p.coordinate?.longitude,
                 };
@@ -2232,12 +2430,14 @@ async function runSearch(query, { allowNominatim = false } = {}) {
                 const city = addr.city || addr.town || addr.village || "";
                 const address = [street, city, addr.state, addr.postcode].filter(Boolean).join(", ") || r.display_name;
                 const isArea = ["place", "boundary", "postcode"].includes(r.category) || ["city", "town", "village", "postcode", "state", "country", "suburb"].includes(r.addresstype);
+                const contacts = HC.extractContactsFromOsmTags(r.extratags);
                 return {
                     osmKey: `${r.osm_type}/${r.osm_id}`,
                     isArea,
                     name: r.name || r.display_name.split(",")[0],
                     address,
                     openingHours: r.extratags?.opening_hours || "",
+                    ...contacts,
                     lat: Number(r.lat),
                     lng: Number(r.lon),
                 };

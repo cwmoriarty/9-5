@@ -3,15 +3,15 @@
 // - Versioned static assets & icons: CacheFirst
 // - Non-Google /hours/place responses: CacheFirst for 7 days (bounded to 80 entries),
 //   evicting entries if upstream later returns BYPASS or 404.
-const SHELL_CACHE = "nine-to-five-shell-v13";
-const API_CACHE = "nine-to-five-api-v2";
+const SHELL_CACHE = "nine-to-five-shell-v14";
+const API_CACHE = "nine-to-five-api-v3";
 const MAX_API_ENTRIES = 80;
 const API_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const PRECACHE_URLS = [
-    "./app.css?v=13",
-    "./hourscal.js?v=13",
-    "./app.mjs?v=13",
-    "./preview.mjs?v=13",
+    "./app.css?v=14",
+    "./hourscal.js?v=14",
+    "./app.mjs?v=14",
+    "./preview.mjs?v=14",
     "./manifest.webmanifest",
     "./favicon.svg",
     "./icon-192.png",

@@ -14,6 +14,24 @@ test("sanitizeHttpsUrl rejects non-https, whitespace, CRLF, and control chars", 
     assert.equal(HC.sanitizeHttpsUrl("https://" + "a".repeat(600) + ".com"), "");
 });
 
+test("sanitizePublicWebUrl and sanitizeTelHref reject SSRF hosts, private IPs, and XSS schemes", () => {
+    assert.equal(HC.sanitizePublicWebUrl("https://www.atomicafe.com/"), "https://www.atomicafe.com/");
+    assert.equal(HC.sanitizePublicWebUrl("http://atomicafe.com"), "http://atomicafe.com/");
+    assert.equal(HC.sanitizePublicWebUrl("http://127.0.0.1/"), "");
+    assert.equal(HC.sanitizePublicWebUrl("http://169.254.169.254/latest/meta-data/"), "");
+    assert.equal(HC.sanitizePublicWebUrl("http://[::1]/"), "");
+    assert.equal(HC.sanitizePublicWebUrl("http://localhost/admin"), "");
+    assert.equal(HC.sanitizePublicWebUrl("https://metadata.google.internal/"), "");
+    assert.equal(HC.sanitizePublicWebUrl("https://user:pass@example.com/"), "");
+    assert.equal(HC.sanitizePublicWebUrl("https://example.com:8443/"), "");
+    assert.equal(HC.sanitizePublicWebUrl("javascript:alert(1)"), "");
+
+    assert.equal(HC.sanitizeTelHref("javascript:alert(1)"), "");
+    assert.equal(HC.sanitizeTelHref("+1 (978) 922-0042\r\nBEGIN:VALARM"), "");
+    assert.equal(HC.sanitizeTelHref("12345"), "");
+    assert.equal(HC.sanitizeTelHref("1234567890123456"), "");
+});
+
 test("buildIcs strips CRLF injection in url, refresh, timeZone, name, and address", () => {
     const days = HC.parseWeek("Monday, 9 AM to 5 PM").days;
     const ics = HC.buildIcs({

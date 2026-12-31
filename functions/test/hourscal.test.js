@@ -343,6 +343,81 @@ test("canonical ID, bundle, URL helpers and UTF-8 line folding", () => {
     }
 });
 
+test("phone, Instagram, Facebook, OSM tag, HTML social extraction, and ICS contact lines", () => {
+    assert.equal(HC.sanitizeTelHref("+1 (978) 922-0042"), "tel:+19789220042");
+    assert.equal(HC.sanitizeTelHref("tel:978-922-0042"), "tel:9789220042");
+    assert.equal(HC.formatPhoneDisplay("+19789220042"), "+1 (978) 922-0042");
+    assert.equal(HC.formatPhoneDisplay("9789220042"), "(978) 922-0042");
+    assert.equal(HC.formatPhoneDisplay("+44 20 7946 0958"), "+44 20 7946 0958");
+
+    assert.equal(HC.normalizeInstagramUrl("http://instagram.com/atomiccafebeverly?hl=en"), "https://www.instagram.com/atomiccafebeverly/");
+    assert.equal(HC.normalizeInstagramUrl("@atomiccafebeverly", { allowBareHandle: true }), "https://www.instagram.com/atomiccafebeverly/");
+    assert.equal(HC.normalizeInstagramUrl("https://www.instagram.com/p/C12345/"), "");
+    assert.equal(HC.normalizeInstagramUrl("https://www.instagram.com/wix/"), "");
+    assert.equal(HC.normalizeInstagramUrl("https://www.instagram.com/reel/abc/"), "");
+
+    assert.equal(HC.normalizeFacebookUrl("https://m.facebook.com/thecabot/?ref=page"), "https://www.facebook.com/thecabot/");
+    assert.equal(HC.normalizeFacebookUrl("https://www.facebook.com/profile.php?id=100063512345678"), "https://www.facebook.com/profile.php?id=100063512345678");
+    assert.equal(HC.normalizeFacebookUrl("https://www.facebook.com/p/Atomic-Cafe-100063512345678/"), "https://www.facebook.com/p/Atomic-Cafe-100063512345678/");
+    assert.equal(HC.normalizeFacebookUrl("https://www.facebook.com/pg/atomiccafebeverly/about/"), "https://www.facebook.com/atomiccafebeverly/");
+    assert.equal(HC.normalizeFacebookUrl("http://www.facebook.com/2008/fbml"), "");
+    assert.equal(HC.normalizeFacebookUrl("https://www.facebook.com/sharer/sharer.php?u=https://example.com"), "");
+    assert.equal(HC.normalizeFacebookUrl("https://www.facebook.com/tr?id=12345"), "");
+    assert.equal(HC.normalizeFacebookUrl("https://www.facebook.com/squarespace/"), "");
+
+    const osm = HC.extractContactsFromOsmTags({
+        "contact:phone": "+19789220042",
+        "contact:website": "atomicafe.com",
+        "contact:instagram": "@atomiccafebeverly",
+        facebook: "https://fb.me/atomicoffeeroasters",
+    });
+    assert.deepEqual(osm, {
+        phone: "+1 (978) 922-0042",
+        website: "https://atomicafe.com/",
+        instagram: "https://www.instagram.com/atomiccafebeverly/",
+        facebook: "https://www.facebook.com/atomicoffeeroasters/",
+    });
+
+    // Real-world HTML with XML namespace trap, post embed trap, JSON-LD sameAs, and escaped script URLs
+    const html = `
+        <html xmlns:fb="http://www.facebook.com/2008/fbml">
+        <head>
+          <script type="application/ld+json">{"@type":"CafeOrCoffeeShop","telephone":"978-922-0042","sameAs":["https://instagram.com/atomiccafebeverly"]}</script>
+        </head>
+        <body>
+          <a href="https://www.instagram.com/p/ABC123/">Post</a>
+          <a href="https://www.facebook.com/sharer/sharer.php?u=x">Share</a>
+          <a href="https://www.facebook.com/wix">Wix</a>
+          <a href="tel:978-922-0042">Call</a>
+          <script>window.__DATA__ = {"fb":"https:\\/\\/www.facebook.com\\/p\\/Atomic-Cafe-100063512345678\\/"};</script>
+        </body></html>
+    `;
+    const extracted = HC.extractSocialFromHtml(html, "Atomic Cafe");
+    assert.deepEqual(extracted, {
+        instagram: "https://www.instagram.com/atomiccafebeverly/",
+        facebook: "https://www.facebook.com/p/Atomic-Cafe-100063512345678/",
+        phone: "978-922-0042",
+    });
+
+    const days = HC.parseWeek("Monday, 9 AM to 5 PM").days;
+    const ics = HC.buildIcs({
+        name: "Atomic Cafe",
+        address: "265 Cabot St, Beverly, MA 01915",
+        phone: "+1 (978) 922-0042",
+        website: "https://www.atomicafe.com/",
+        instagram: "https://www.instagram.com/atomiccafebeverly/",
+        facebook: "https://www.facebook.com/atomicoffeeroasters/",
+        days,
+        timeZone: "America/New_York",
+        now: NOW,
+    });
+    const unfolded = ics.replace(/\r\n /g, "");
+    assert.match(unfolded, /Phone: \+1 \(978\) 922-0042/);
+    assert.match(unfolded, /Instagram: https:\/\/www\.instagram\.com\/atomiccafebeverly\//);
+    assert.match(unfolded, /Facebook: https:\/\/www\.facebook\.com\/atomicoffeeroasters\//);
+    assert.match(unfolded, /Website: https:\/\/www\.atomicafe\.com\//);
+});
+
 test("extension, public, and cloudflare copies of hourscal.js match functions copy", () => {
     const a = fs.readFileSync(path.join(__dirname, "../hourscal.js"), "utf8");
     const b = fs.readFileSync(path.join(__dirname, "../../extension/src/hourscal.js"), "utf8");
