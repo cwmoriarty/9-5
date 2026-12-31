@@ -750,11 +750,11 @@
     }
 
     /**
-     * Extract official Instagram, Facebook, and fallback phone from bounded HTML (<= 256 KiB).
+     * Extract official Instagram, Facebook, and fallback phone from bounded HTML (<= 768 KiB).
      * Priority: (1) Schema.org JSON-LD sameAs/telephone, (2) <a>/<link> hrefs, (3) raw/escaped script URLs.
      */
     function extractSocialFromHtml(rawHtml, placeName = "") {
-        const html = String(rawHtml || "").slice(0, 262144);
+        const html = String(rawHtml || "").slice(0, 786432);
         if (!html) return { instagram: "", facebook: "", phone: "" };
         const placeTokens = clean(placeName)
             .toLowerCase()
@@ -842,6 +842,77 @@
         }
 
         return { instagram, facebook, phone };
+    }
+
+    const MATCH_STOP_WORDS = new Set([
+        "the", "and", "for", "with", "inc", "llc", "ltd", "corp", "company",
+        "cafe", "coffee", "restaurant", "bar", "grill", "kitchen", "pub",
+        "shop", "store", "market", "bakery", "deli", "pizza", "bistro",
+        "salon", "spa", "hotel", "inn", "house", "club", "center", "centre",
+        "street", "avenue", "road", "boulevard", "drive", "lane", "way",
+        "suite", "unit", "united", "states", "usa", "north", "south", "east", "west",
+    ]);
+
+    function distinctiveTokens(str, minLen = 3) {
+        return clean(str)
+            .toLowerCase()
+            .normalize("NFKD")
+            .replace(/[\u0300-\u036f]/g, "")
+            .replace(/[^a-z0-9]+/g, " ")
+            .trim()
+            .split(/\s+/)
+            .filter((t) => t.length >= minLen && !MATCH_STOP_WORDS.has(t));
+    }
+
+    /**
+     * Verify fetched HTML plausibly belongs to the target business before trusting a client-supplied hintUrl.
+     * Returns { ok, strong } where `ok` requires name match and `strong` also verifies location/phone/domain.
+     */
+    function htmlMatchesPlace(rawHtml, { name = "", address = "", phone = "", url = "" } = {}) {
+        const html = String(rawHtml || "").slice(0, 786432);
+        if (!html) return { ok: false, strong: false };
+        const low = html.toLowerCase();
+        const nameToks = [...new Set(distinctiveTokens(name, 3))];
+        if (!nameToks.length) return { ok: false, strong: false };
+
+        let nameHits = 0;
+        for (const tok of nameToks) {
+            if (low.includes(tok)) nameHits += 1;
+        }
+        const neededNameHits = nameToks.length === 1 ? 1 : Math.min(2, nameToks.length);
+        const matchesName = nameHits >= neededNameHits;
+        if (!matchesName) return { ok: false, strong: false };
+
+        // Check hostname overlap (e.g. pickledattheonion.com or starbucks.com).
+        let hostMatch = false;
+        try {
+            const host = new URL(url).hostname.toLowerCase().replace(/^www\./, "");
+            hostMatch = nameToks.some((t) => t.length >= 4 && host.includes(t));
+        } catch { /* ignore */ }
+
+        // Check street/city/postal or phone digits in HTML.
+        let locMatch = false;
+        const addrStr = clean(address);
+        if (addrStr) {
+            const zipM = /\b(\d{5})\b/.exec(addrStr);
+            if (zipM && low.includes(zipM[1])) locMatch = true;
+            if (!locMatch) {
+                const addrToks = [...new Set(distinctiveTokens(addrStr, 4))].filter((t) => !/^\d+$/.test(t));
+                for (const t of addrToks) {
+                    if (low.includes(t)) { locMatch = true; break; }
+                }
+            }
+        }
+        if (!locMatch && phone) {
+            const digits = String(phone).replace(/\D/g, "");
+            const last7 = digits.slice(-7);
+            if (last7.length === 7) {
+                const formatted7 = `${last7.slice(0, 3)}-${last7.slice(3)}`;
+                if (low.includes(last7) || low.includes(formatted7)) locMatch = true;
+            }
+        }
+
+        return { ok: true, strong: Boolean(locMatch || hostMatch) };
     }
 
     const FRACTIONAL_OFFSET_TZ = {
@@ -1818,6 +1889,7 @@
         classifyContactUrls,
         extractContactsFromOsmTags,
         extractSocialFromHtml,
+        htmlMatchesPlace,
         offsetToTimeZone,
         isHolidayMode,
         holidaysForYear,

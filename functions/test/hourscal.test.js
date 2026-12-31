@@ -416,6 +416,24 @@ test("phone, Instagram, Facebook, OSM tag, HTML social extraction, and ICS conta
     assert.match(unfolded, /Instagram: https:\/\/www\.instagram\.com\/atomiccafebeverly\//);
     assert.match(unfolded, /Facebook: https:\/\/www\.facebook\.com\/atomicoffeeroasters\//);
     assert.match(unfolded, /Website: https:\/\/www\.atomicafe\.com\//);
+
+    // htmlMatchesPlace verifies real sites (local & chain) and rejects unrelated/spoofed sites
+    assert.deepEqual(
+        HC.htmlMatchesPlace("<title>The Pickled Onion</title><footer>355 Rantoul St, Beverly MA 01915</footer>", {
+            name: "The Pickled Onion",
+            address: "355 Rantoul St, Beverly, MA 01915",
+            url: "https://pickledattheonion.com/",
+        }),
+        { ok: true, strong: true },
+    );
+    assert.deepEqual(
+        HC.htmlMatchesPlace("<title>Unrelated Spam Site</title><body>Buy cheap watches</body>", {
+            name: "The Pickled Onion",
+            address: "355 Rantoul St, Beverly, MA 01915",
+            url: "https://evil.example/",
+        }),
+        { ok: false, strong: false },
+    );
 });
 
 test("extension, public, and cloudflare copies of hourscal.js match functions copy", () => {

@@ -27,7 +27,7 @@ const MAPKIT_TOKEN_ORIGINS = new Set([
 const OSM_ICS_PATH_RE = /^\/hours\/osm-(?:node|way|relation)-\d{1,18}\.ics$/;
 const SAFE_TZ_RE = /^[A-Za-z0-9_+-]+(?:\/[A-Za-z0-9_+-]+)*$/;
 const PLACE_KV_PREFIX = "p9:";
-const EDGE_CACHE_VER = "e12";
+const EDGE_CACHE_VER = "e14";
 
 const TTL_PLACE_OPEN_SEC = 180 * 86400;   // 180 days for OSM/HERE places with hours
 const TTL_PLACE_EMPTY_SEC = 14 * 86400;   // 14 days for 200 places with no listed hours
@@ -37,7 +37,9 @@ const TTL_MAPKIT_EDGE_SEC = 900;          // 15 min edge cache (with remaining-a
 const TTL_SOCIAL_FOUND_SEC = 30 * 86400;  // 30 days for extracted business social profiles
 const TTL_SOCIAL_EMPTY_SEC = 7 * 86400;   // 7 days for websites without IG/FB or unreachable
 const SOCIAL_TOKEN_TTL_SEC = 600;         // 10 min HMAC token for non-D1 (Google) websites
-const MAX_SOCIAL_HTML_BYTES = 262144;     // 256 KiB hard stream cap for external website HTML
+const SOCIAL_HEAD_BYTES = 524288;         // 512 KiB head capture (<head>, JSON-LD, nav)
+const SOCIAL_TAIL_BYTES = 262144;         // 256 KiB rolling tail capture (<footer> on large CMS sites)
+const SOCIAL_MAX_READ_BYTES = 1572864;    // 1.5 MiB hard total stream read cap
 
 const SOCIAL_SKIP_SUFFIXES = [
     "9-5.app", "google.com", "goo.gl", "apple.com", "instagram.com", "instagr.am",
@@ -75,12 +77,13 @@ async function importSocialHmacKey(secret) {
     );
 }
 
-async function signSocialToken(websiteUrl, placeName, secret) {
-    if (!secret || !websiteUrl) return "";
+async function signSocialToken(websiteUrl, placeName, placeAddress, secret) {
+    if (!secret || (!websiteUrl && !placeName)) return "";
     try {
         const payload = JSON.stringify({
-            u: websiteUrl,
+            u: websiteUrl || "",
             n: String(placeName || "").slice(0, 120),
+            a: String(placeAddress || "").slice(0, 160),
             e: Math.floor(Date.now() / 1000) + SOCIAL_TOKEN_TTL_SEC,
         });
         const payloadBytes = new TextEncoder().encode(payload);
@@ -104,64 +107,109 @@ async function verifySocialToken(token, secret) {
         const ok = await crypto.subtle.verify("HMAC", key, sigBytes, new TextEncoder().encode(payloadB64));
         if (!ok) return null;
         const parsed = JSON.parse(new TextDecoder().decode(fromBase64Url(payloadB64)));
-        if (!parsed || typeof parsed.u !== "string" || typeof parsed.e !== "number") return null;
+        if (!parsed || typeof parsed.e !== "number") return null;
         if (parsed.e < Math.floor(Date.now() / 1000)) return null;
-        const cleanUrl = HC.sanitizePublicWebUrl(parsed.u);
-        if (!cleanUrl) return null;
-        return { url: cleanUrl, name: typeof parsed.n === "string" ? parsed.n.slice(0, 120) : "" };
+        const cleanUrl = parsed.u ? HC.sanitizePublicWebUrl(parsed.u) : "";
+        const name = typeof parsed.n === "string" ? parsed.n.slice(0, 120) : "";
+        const address = typeof parsed.a === "string" ? parsed.a.slice(0, 160) : "";
+        if (!cleanUrl && !name) return null;
+        return { url: cleanUrl, name, address };
     } catch {
         return null;
     }
 }
 
-async function readBoundedHtml(response, maxBytes = MAX_SOCIAL_HTML_BYTES) {
+/**
+ * Stream up to SOCIAL_MAX_READ_BYTES while preserving both head (<= 512 KiB) and tail (<= 256 KiB)
+ * so <head> JSON-LD and <footer> social links are both captured on large Wix/Squarespace/Elementor pages.
+ */
+async function readBoundedHtml(response) {
     if (!response?.body) return "";
     const reader = response.body.getReader();
-    const chunks = [];
-    let total = 0;
+    const headChunks = [];
+    let headLen = 0;
+    const tailChunks = [];
+    let tailLen = 0;
+    let totalRead = 0;
     try {
-        while (total < maxBytes) {
+        while (totalRead < SOCIAL_MAX_READ_BYTES) {
             const { value, done } = await reader.read();
             if (done) break;
             if (!value || !value.byteLength) continue;
-            const remaining = maxBytes - total;
-            if (value.byteLength > remaining) {
-                chunks.push(value.subarray(0, remaining));
-                total = maxBytes;
+            const allowed = SOCIAL_MAX_READ_BYTES - totalRead;
+            const slice = value.byteLength > allowed ? value.subarray(0, allowed) : value;
+            totalRead += slice.byteLength;
+
+            if (headLen < SOCIAL_HEAD_BYTES) {
+                const needHead = SOCIAL_HEAD_BYTES - headLen;
+                if (slice.byteLength <= needHead) {
+                    headChunks.push(slice);
+                    headLen += slice.byteLength;
+                } else {
+                    headChunks.push(slice.subarray(0, needHead));
+                    headLen = SOCIAL_HEAD_BYTES;
+                    const rem = slice.subarray(needHead);
+                    tailChunks.push(rem);
+                    tailLen += rem.byteLength;
+                }
+            } else {
+                tailChunks.push(slice);
+                tailLen += slice.byteLength;
+                while (tailLen > SOCIAL_TAIL_BYTES && tailChunks.length > 1) {
+                    const dropped = tailChunks.shift();
+                    tailLen -= dropped.byteLength;
+                }
+            }
+
+            if (totalRead >= SOCIAL_MAX_READ_BYTES) {
                 await reader.cancel().catch(() => {});
                 break;
             }
-            chunks.push(value);
-            total += value.byteLength;
         }
     } catch {
         // Return whatever partial HTML was safely streamed before timeout/abort.
     } finally {
         reader.releaseLock();
     }
-    const merged = new Uint8Array(total);
+
+    const headMerged = new Uint8Array(headLen);
     let offset = 0;
-    for (const c of chunks) {
-        merged.set(c, offset);
+    for (const c of headChunks) {
+        headMerged.set(c, offset);
         offset += c.byteLength;
     }
-    return new TextDecoder("utf-8", { fatal: false }).decode(merged);
+    const dec = new TextDecoder("utf-8", { fatal: false });
+    if (tailLen === 0) return dec.decode(headMerged);
+
+    const tailMerged = new Uint8Array(Math.min(tailLen, SOCIAL_TAIL_BYTES));
+    let skip = Math.max(0, tailLen - SOCIAL_TAIL_BYTES);
+    let tOff = 0;
+    for (const c of tailChunks) {
+        if (skip >= c.byteLength) {
+            skip -= c.byteLength;
+            continue;
+        }
+        const part = skip > 0 ? c.subarray(skip) : c;
+        skip = 0;
+        tailMerged.set(part, tOff);
+        tOff += part.byteLength;
+    }
+    return `${dec.decode(headMerged)}\n${dec.decode(tailMerged)}`;
 }
 
-/** SSRF-hardened, redirect-validated, byte-bounded public HTML fetch for business websites. */
-async function fetchPublicHtmlBounded(startUrl) {
+async function fetchSinglePublicHtml(startUrl) {
     let currentUrl = HC.sanitizePublicWebUrl(startUrl);
-    if (!currentUrl) return "";
+    if (!currentUrl) return { html: "", reachable: false };
     for (let hop = 0; hop <= 3; hop++) {
         let parsed;
-        try { parsed = new URL(currentUrl); } catch { return ""; }
-        if (isSkippedSocialHost(parsed.hostname)) return "";
+        try { parsed = new URL(currentUrl); } catch { return { html: "", reachable: false }; }
+        if (isSkippedSocialHost(parsed.hostname)) return { html: "", reachable: false };
         let res;
         try {
             res = await fetch(currentUrl, {
                 method: "GET",
                 redirect: "manual",
-                signal: AbortSignal.timeout(3000),
+                signal: AbortSignal.timeout(3500),
                 headers: {
                     Accept: "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
                     "Accept-Language": "en-US,en;q=0.9",
@@ -169,32 +217,48 @@ async function fetchPublicHtmlBounded(startUrl) {
                 },
             });
         } catch {
-            return "";
+            return { html: "", reachable: false };
         }
         if (res.status >= 300 && res.status < 400) {
             const loc = res.headers.get("Location");
             await res.body?.cancel().catch(() => {});
-            if (!loc || hop === 3) return "";
+            if (!loc || hop === 3) return { html: "", reachable: false };
             try {
                 currentUrl = HC.sanitizePublicWebUrl(new URL(loc, currentUrl).toString());
             } catch {
-                return "";
+                return { html: "", reachable: false };
             }
-            if (!currentUrl) return "";
+            if (!currentUrl) return { html: "", reachable: false };
             continue;
         }
         if (!res.ok) {
             await res.body?.cancel().catch(() => {});
-            return "";
+            return { html: "", reachable: false };
         }
         const ct = (res.headers.get("Content-Type") || "").toLowerCase();
         if (ct && !ct.includes("text/html") && !ct.includes("application/xhtml+xml")) {
             await res.body?.cancel().catch(() => {});
-            return "";
+            return { html: "", reachable: true };
         }
-        return readBoundedHtml(res, MAX_SOCIAL_HTML_BYTES);
+        const html = await readBoundedHtml(res);
+        return { html, reachable: true };
     }
-    return "";
+    return { html: "", reachable: false };
+}
+
+/** SSRF-hardened, redirect-validated, byte-bounded public HTML fetch (with https://www. retry on apex DNS/TLS errors). */
+async function fetchPublicHtmlBounded(startUrl) {
+    const first = await fetchSinglePublicHtml(startUrl);
+    if (first.reachable) return first;
+    try {
+        const u = new URL(HC.sanitizePublicWebUrl(startUrl));
+        if (!u.hostname.toLowerCase().startsWith("www.")) {
+            u.protocol = "https:";
+            u.hostname = `www.${u.hostname}`;
+            return fetchSinglePublicHtml(u.toString());
+        }
+    } catch { /* ignore */ }
+    return first;
 }
 
 function canonicalWebsiteCacheKey(rawUrl) {
@@ -203,10 +267,36 @@ function canonicalWebsiteCacheKey(rawUrl) {
     try {
         const u = new URL(clean);
         const path = u.pathname.replace(/\/+$/, "") || "/";
-        return `social:v1:${u.origin.toLowerCase()}${path}`;
+        return `social:v3:${u.origin.toLowerCase()}${path}`;
     } catch {
         return "";
     }
+}
+
+function buildCompactMatchText(html) {
+    if (!html) return "";
+    const parts = [];
+    const titleM = /<title[^>]*>([\s\S]{1,300}?)<\/title>/i.exec(html);
+    if (titleM) parts.push(titleM[1]);
+    const ldRe = /<script\b[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]{1,4000}?)<\/script>/gi;
+    let m;
+    let n = 0;
+    while ((m = ldRe.exec(html)) !== null && n < 4) {
+        n += 1;
+        parts.push(m[1]);
+    }
+    const stripped = html
+        .replace(/<script\b[\s\S]*?<\/script>/gi, " ")
+        .replace(/<style\b[\s\S]*?<\/style>/gi, " ")
+        .replace(/<[^>]+>/g, " ")
+        .replace(/\s+/g, " ")
+        .trim();
+    if (stripped.length <= 2400) {
+        parts.push(stripped);
+    } else {
+        parts.push(stripped.slice(0, 1200), stripped.slice(-1200));
+    }
+    return parts.join(" ").replace(/\s+/g, " ").trim().slice(0, 4096);
 }
 
 async function dbStoreSocialCache(env, cacheKey, data, foundAny) {
@@ -231,32 +321,51 @@ async function dbUpdatePlaceJson(env, placeId, placeObj, source) {
     } catch { /* ignore */ }
 }
 
-async function extractAndCacheWebsiteSocial(env, websiteUrl, placeName, ctx) {
-    const cacheKey = canonicalWebsiteCacheKey(websiteUrl);
-    if (!cacheKey) return { instagram: "", facebook: "", phone: "", cached: false };
+async function extractAndCacheWebsiteSocial(env, websiteUrl, placeName, ctx, verifyMeta = null) {
+    const cleanUrl = HC.sanitizePublicWebUrl(websiteUrl);
+    const cacheKey = canonicalWebsiteCacheKey(cleanUrl);
+    if (!cacheKey) return { instagram: "", facebook: "", phone: "", reachable: false, cached: false, match: { ok: false, strong: false } };
     const hit = await dbGetQuery(env, cacheKey);
     if (hit?.status === 200 && hit.body) {
         try {
             const parsed = JSON.parse(hit.body);
+            const matchText = typeof parsed.matchText === "string" ? parsed.matchText : "";
+            const match = verifyMeta
+                ? HC.htmlMatchesPlace(matchText, { ...verifyMeta, url: cleanUrl })
+                : { ok: true, strong: true };
             return {
                 instagram: HC.normalizeInstagramUrl(parsed.instagram || ""),
                 facebook: HC.normalizeFacebookUrl(parsed.facebook || ""),
                 phone: HC.formatPhoneDisplay(parsed.phone || ""),
+                reachable: parsed.reachable !== false,
                 cached: true,
+                match,
             };
         } catch { /* fall through */ }
     }
-    const html = await fetchPublicHtmlBounded(websiteUrl);
-    const extracted = HC.extractSocialFromHtml(html, placeName);
+    const { html, reachable } = await fetchPublicHtmlBounded(cleanUrl);
+    const extracted = html ? HC.extractSocialFromHtml(html, placeName) : { instagram: "", facebook: "", phone: "" };
+    const match = verifyMeta
+        ? HC.htmlMatchesPlace(html, { ...verifyMeta, url: cleanUrl })
+        : { ok: true, strong: true };
     const payload = {
         instagram: extracted.instagram || "",
         facebook: extracted.facebook || "",
         phone: extracted.phone || "",
+        reachable,
+        matchText: html ? buildCompactMatchText(html) : "",
     };
     const foundAny = Boolean(payload.instagram || payload.facebook || payload.phone);
     if (ctx) ctx.waitUntil(dbStoreSocialCache(env, cacheKey, payload, foundAny));
     else await dbStoreSocialCache(env, cacheKey, payload, foundAny);
-    return { ...payload, cached: false };
+    return {
+        instagram: payload.instagram,
+        facebook: payload.facebook,
+        phone: payload.phone,
+        reachable,
+        cached: false,
+        match,
+    };
 }
 
 const isValidFeedId = HC.isValidFeedId;
@@ -753,13 +862,15 @@ export default {
 
             const rawPid = normText(url.searchParams.get("placeId"), 300, false);
             const rawToken = (url.searchParams.get("st") || "").trim();
+            const rawHint = (url.searchParams.get("hintUrl") || "").trim();
+            const hintUrl = HC.sanitizePublicWebUrl(rawHint);
 
             if (rawPid) {
                 if (!isValidFeedId(rawPid) || isGooglePlaceId(rawPid)) {
                     return new Response(JSON.stringify({ error: "Invalid placeId" }), { status: 400, headers: h });
                 }
                 const socialEdgeKey = new Request(
-                    `https://cache.9-5.internal/${EDGE_CACHE_VER}/social/pid/${await sha256Hex(rawPid)}`,
+                    `https://cache.9-5.internal/${EDGE_CACHE_VER}/social/pid/${await sha256Hex(`${rawPid}|${hintUrl}`)}`,
                     { method: "GET" },
                 );
                 const edgeHit = await edgeCache.match(socialEdgeKey);
@@ -798,40 +909,67 @@ export default {
                 }
 
                 let phone = HC.formatPhoneDisplay(place.phone || "");
-                const website = HC.sanitizePublicWebUrl(place.website || "");
+                let website = HC.sanitizePublicWebUrl(place.website || "");
                 let instagram = HC.normalizeInstagramUrl(place.instagram || "");
                 let facebook = HC.normalizeFacebookUrl(place.facebook || "");
-                let cacheState = place.socialChecked ? "D1" : "MISS";
+                let websiteReachable = Boolean(place.websiteReachable);
+                let cacheState = Number(place.socialChecked) >= 3 ? "D1" : "MISS";
 
-                if (!place.socialChecked && website && (!instagram || !facebook || !phone)) {
+                // 1. Evaluate the provider's own website first (cached in D1 for 7–30 days).
+                let primaryReachable = websiteReachable;
+                if (website && (Number(place.socialChecked) < 3 || (!instagram && !facebook))) {
                     const extracted = await extractAndCacheWebsiteSocial(env, website, place.name || "", ctx);
+                    primaryReachable = extracted.reachable;
+                    websiteReachable = extracted.reachable;
                     if (extracted.cached) cacheState = "D1";
                     if (!instagram && extracted.instagram) instagram = extracted.instagram;
                     if (!facebook && extracted.facebook) facebook = extracted.facebook;
                     if (!phone && extracted.phone) phone = extracted.phone;
-                    const updatedPlace = {
-                        ...place,
-                        phone,
-                        website,
-                        instagram,
-                        facebook,
-                        contactVer: 1,
-                        socialChecked: 1,
-                    };
-                    ctx.waitUntil(dbUpdatePlaceJson(env, rawPid, updatedPlace, source));
-                } else if (!place.socialChecked) {
-                    ctx.waitUntil(dbUpdatePlaceJson(env, rawPid, {
-                        ...place,
-                        phone,
-                        website,
-                        instagram,
-                        facebook,
-                        contactVer: 1,
-                        socialChecked: 1,
-                    }, source));
                 }
 
-                const body = JSON.stringify({ phone, website, instagram, facebook });
+                // 2. When provider website is missing, unreachable (stale HERE domain), or lacked IG/FB,
+                //    evaluate a client-supplied Apple MapKit JS website hint ONLY after verifying HTML matches this place.
+                let healedByHint = false;
+                if (hintUrl && hintUrl !== website && (!website || !primaryReachable || (!instagram && !facebook))) {
+                    const hintRes = await extractAndCacheWebsiteSocial(env, hintUrl, place.name || "", ctx, {
+                        name: place.name || "",
+                        address: place.address || "",
+                        phone: place.phone || "",
+                    });
+                    if (hintRes.reachable && hintRes.match.ok) {
+                        websiteReachable = true;
+                        if (!instagram && hintRes.instagram) instagram = hintRes.instagram;
+                        if (!facebook && hintRes.facebook) facebook = hintRes.facebook;
+                        if (!website || !primaryReachable || hintRes.instagram || hintRes.facebook) {
+                            website = hintUrl;
+                        }
+                        if (hintRes.phone && (!phone || !primaryReachable)) {
+                            phone = hintRes.phone;
+                        }
+                        // Persist healed contacts back into D1 `places` only when BOTH name and location/domain verified.
+                        if (hintRes.match.strong && (!place.website || !primaryReachable || (!place.instagram && !place.facebook))) {
+                            healedByHint = true;
+                        }
+                    }
+                }
+
+                if (Number(place.socialChecked) < 3 || healedByHint) {
+                    const persistObj = healedByHint
+                        ? { ...place, phone, website, instagram, facebook, websiteReachable, contactVer: 1, socialChecked: 3 }
+                        : {
+                            ...place,
+                            phone: place.phone || phone,
+                            website: place.website || website,
+                            instagram: place.instagram || instagram,
+                            facebook: place.facebook || facebook,
+                            websiteReachable: primaryReachable,
+                            contactVer: 1,
+                            socialChecked: 3,
+                        };
+                    ctx.waitUntil(dbUpdatePlaceJson(env, rawPid, persistObj, source));
+                }
+
+                const body = JSON.stringify({ phone, website, instagram, facebook, websiteReachable });
                 h.set("Cache-Control", "public, max-age=86400, s-maxage=604800");
                 h.set("X-Hours-Cache", cacheState);
                 const storeH = new Headers(h);
@@ -846,7 +984,7 @@ export default {
                     return new Response(JSON.stringify({ error: "Invalid or expired token" }), { status: 403, headers: h });
                 }
                 const socialEdgeKey = new Request(
-                    `https://cache.9-5.internal/${EDGE_CACHE_VER}/social/url/${await sha256Hex(verified.url)}`,
+                    `https://cache.9-5.internal/${EDGE_CACHE_VER}/social/url/${await sha256Hex(`${verified.url}|${hintUrl}`)}`,
                     { method: "GET" },
                 );
                 const edgeHit = await edgeCache.match(socialEdgeKey);
@@ -856,15 +994,36 @@ export default {
                     outH.set("X-Hours-Cache", "EDGE");
                     return new Response(isHead ? null : edgeHit.body, { status: 200, headers: outH });
                 }
-                const extracted = await extractAndCacheWebsiteSocial(env, verified.url, verified.name, ctx);
-                const body = JSON.stringify({
-                    phone: extracted.phone || "",
-                    website: verified.url,
-                    instagram: extracted.instagram || "",
-                    facebook: extracted.facebook || "",
-                });
+                let website = verified.url;
+                let instagram = "";
+                let facebook = "";
+                let phone = "";
+                let websiteReachable = false;
+                let wasCached = false;
+                if (verified.url) {
+                    const extracted = await extractAndCacheWebsiteSocial(env, verified.url, verified.name, ctx);
+                    instagram = extracted.instagram || "";
+                    facebook = extracted.facebook || "";
+                    phone = extracted.phone || "";
+                    websiteReachable = extracted.reachable;
+                    wasCached = extracted.cached;
+                }
+                if (hintUrl && hintUrl !== website && (!website || !websiteReachable || (!instagram && !facebook))) {
+                    const hintRes = await extractAndCacheWebsiteSocial(env, hintUrl, verified.name, ctx, {
+                        name: verified.name,
+                        address: verified.address,
+                    });
+                    if (hintRes.reachable && hintRes.match.ok) {
+                        websiteReachable = true;
+                        if (!instagram && hintRes.instagram) instagram = hintRes.instagram;
+                        if (!facebook && hintRes.facebook) facebook = hintRes.facebook;
+                        if (!website || !websiteReachable || hintRes.instagram || hintRes.facebook) website = hintUrl;
+                        if (!phone && hintRes.phone) phone = hintRes.phone;
+                    }
+                }
+                const body = JSON.stringify({ phone, website, instagram, facebook, websiteReachable });
                 h.set("Cache-Control", "public, max-age=3600");
-                h.set("X-Hours-Cache", extracted.cached ? "D1" : "MISS");
+                h.set("X-Hours-Cache", wasCached ? "D1" : "MISS");
                 ctx.waitUntil(edgeCache.put(socialEdgeKey, new Response(body, { status: 200, headers: h })).catch(() => {}));
                 return new Response(isHead ? null : body, { status: 200, headers: h });
             }
@@ -1171,8 +1330,8 @@ export default {
                     if (path === "/hours/place" && env.ORIGIN_SECRET) {
                         try {
                             const parsed = JSON.parse(bodyText);
-                            if (parsed?.website && (!parsed.instagram || !parsed.facebook)) {
-                                const st = await signSocialToken(parsed.website, parsed.name || "", env.ORIGIN_SECRET);
+                            if (parsed && (!parsed.instagram || !parsed.facebook)) {
+                                const st = await signSocialToken(parsed.website || "", parsed.name || "", parsed.address || "", env.ORIGIN_SECRET);
                                 if (st) outBody = JSON.stringify({ ...parsed, socialToken: st });
                             }
                         } catch { /* keep original body */ }

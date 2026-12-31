@@ -2,7 +2,7 @@ import {
     WEEKDAY_SHORT, WEEKDAY_LONG, SAMPLE_TEMPLATES,
     allDayLabel, timeWindow, gutterLabels, layoutDay,
     placeNow, addDays, openStatus, rangeLabel, longTime, shortTime, guessTimeZone,
-} from "./preview.mjs?v=14";
+} from "./preview.mjs?v=16";
 
 const HC = globalThis.HoursCal;
 const { parseOsmOpeningHoursFull: parseOsmHours, formatOsmAddress, googleSearchUrl } = HC;
@@ -16,7 +16,7 @@ const CONFIG = {
 };
 const GOOGLE_IMPORT_URL = "https://calendar.google.com/calendar/r/settings/export";
 const STORAGE_KEY = "hours_prefs_v1";
-const PLACE_CACHE_KEY = "hours_place_cache_v3";
+const PLACE_CACHE_KEY = "hours_place_cache_v5";
 const VISIBLE_DAYS = 7;
 const MAX_OFFSET = 21; // 4 weeks total (current + 3 ahead)
 const PLACE_ID_RE = HC.isValidFeedId;
@@ -48,7 +48,7 @@ const SAMPLE_PLACE = {
     instagram: "https://www.instagram.com/atomiccafebeverly/",
     facebook: "",
     contactVer: 1,
-    socialChecked: 1,
+    socialChecked: 3,
     lat: 42.55035,
     lng: -70.87764,
     timeZone: "America/New_York",
@@ -680,28 +680,90 @@ function renderPlaceContacts(place = state.place) {
 }
 
 const inFlightSocialFetch = new Map();
+let resolveAppleSearchReady = null;
+const appleSearchReady = new Promise((r) => { resolveAppleSearchReady = r; });
 
-function hydratePlaceSocial(place) {
-    if (!place || place.socialChecked) return;
+function appleNameOverlap(a, b) {
+    const toks = (s) => HC.clean(s).toLowerCase().normalize("NFKD").replace(/[\u0300-\u036f]/g, "")
+        .replace(/[^a-z0-9]+/g, " ").trim().split(/\s+/).filter((t) => t.length >= 2 && t !== "the");
+    const ta = new Set(toks(a));
+    const tb = toks(b);
+    if (!ta.size || !tb.length) return false;
+    let hits = 0;
+    for (const t of tb) if (ta.has(t)) hits += 1;
+    return (2 * hits) / (ta.size + tb.length) >= 0.6;
+}
+
+async function lookupAppleContactsClient(place) {
+    if (!place?.name || !Number.isFinite(place.lat) || !Number.isFinite(place.lng)) return null;
+    if (!asearch) {
+        const ready = await Promise.race([
+            appleSearchReady,
+            new Promise((r) => setTimeout(() => r(false), 3500)),
+        ]);
+        if (!ready || !asearch || !globalThis.mapkit) return null;
+    }
+    if (state.place !== place) return null;
+    return new Promise((resolve) => {
+        let settled = false;
+        const finish = (v) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            resolve(v);
+        };
+        const timer = setTimeout(() => finish(null), 3500);
+        try {
+            const region = new mapkit.CoordinateRegion(
+                new mapkit.Coordinate(place.lat, place.lng),
+                new mapkit.CoordinateSpan(0.01, 0.01),
+            );
+            asearch.search(place.name, (err, data) => {
+                if (err || !data?.places) { finish(null); return; }
+                const match = data.places
+                    .map((p) => {
+                        const pLat = p.coordinate?.latitude;
+                        const pLng = p.coordinate?.longitude;
+                        const dist = Number.isFinite(pLat) && Number.isFinite(pLng)
+                            ? distanceMeters(place.lat, place.lng, pLat, pLng)
+                            : Infinity;
+                        return { p, dist };
+                    })
+                    .filter(({ p, dist }) => dist <= 250 && appleNameOverlap(p.name, place.name))
+                    .sort((a, b) => a.dist - b.dist)[0]?.p;
+                if (!match) { finish(null); return; }
+                const urls = HC.classifyContactUrls(Array.isArray(match.urls) ? match.urls : [match.url || ""]);
+                finish({
+                    phone: HC.formatPhoneDisplay(match.telephone || ""),
+                    ...urls,
+                });
+            }, { region });
+        } catch {
+            finish(null);
+        }
+    });
+}
+
+function hydratePlaceSocial(place, { force = false } = {}) {
+    if (!place || (Number(place.socialChecked) >= 3 && !force)) return;
     const base = HC.sanitizeHttpsUrl(CONFIG.backendUrl).replace(/\/+$/, "");
     if (!base) return;
     const c = normalizedPlaceContacts(place);
-    if (c.instagram && c.facebook && c.telHref) {
-        place.socialChecked = 1;
+    if (!force && c.instagram && c.facebook && c.telHref) {
+        place.socialChecked = 3;
         return;
     }
-    if (place.contactVer === 1 && !c.website) {
-        place.socialChecked = 1;
-        return;
-    }
+    const hintUrl = HC.sanitizePublicWebUrl(place.appleWebsite || "");
     const qs = new URLSearchParams();
     let reqKey = "";
     if (place.placeId && PLACE_ID_RE(place.placeId) && !isGoogleSourced(place)) {
         qs.set("placeId", place.placeId);
-        reqKey = `pid:${place.placeId}`;
+        if (hintUrl) qs.set("hintUrl", hintUrl);
+        reqKey = `pid:${place.placeId}|${hintUrl}`;
     } else if (place.socialToken) {
         qs.set("st", place.socialToken);
-        reqKey = `st:${c.website || place.socialToken.slice(0, 32)}`;
+        if (hintUrl) qs.set("hintUrl", hintUrl);
+        reqKey = `st:${c.website || place.socialToken.slice(0, 32)}|${hintUrl}`;
     } else {
         return;
     }
@@ -710,7 +772,7 @@ function hydratePlaceSocial(place) {
     if (!req) {
         req = (async () => {
             const ctrl = new AbortController();
-            const timer = setTimeout(() => ctrl.abort(), 5000);
+            const timer = setTimeout(() => ctrl.abort(), 7000);
             try {
                 const res = await fetch(`${base}/hours/social?${qs}`, { signal: ctrl.signal });
                 if (!res.ok) return null;
@@ -726,17 +788,22 @@ function hydratePlaceSocial(place) {
     }
 
     req.then((data) => {
-        place.socialChecked = 1;
+        place.socialChecked = 3;
         if (!data) return;
         let changed = false;
         const nextPhone = HC.formatPhoneDisplay(data.phone || "");
         const nextWeb = HC.sanitizePublicWebUrl(data.website || "");
         const nextIg = HC.normalizeInstagramUrl(data.instagram || "");
         const nextFb = HC.normalizeFacebookUrl(data.facebook || "");
-        if (!place.phone && nextPhone) { place.phone = nextPhone; changed = true; }
-        if (!place.website && nextWeb) { place.website = nextWeb; changed = true; }
-        if (!place.instagram && nextIg) { place.instagram = nextIg; changed = true; }
-        if (!place.facebook && nextFb) { place.facebook = nextFb; changed = true; }
+        if (nextPhone && (!place.phone || data.websiteReachable)) {
+            if (nextPhone !== place.phone && !place.applePhone) { place.phone = nextPhone; changed = true; }
+        }
+        if (nextWeb && nextWeb !== place.website && (data.websiteReachable || !place.website)) {
+            place.website = nextWeb;
+            changed = true;
+        }
+        if (nextIg && !place.instagram) { place.instagram = nextIg; changed = true; }
+        if (nextFb && !place.facebook) { place.facebook = nextFb; changed = true; }
         if (place.placeId && !isGoogleSourced(place)) {
             putCachedPlace([
                 `pid:${place.placeId}`,
@@ -747,6 +814,35 @@ function hydratePlaceSocial(place) {
         }
         if (changed && state.place === place) {
             renderPlaceContacts(place);
+        }
+        // If provider website was unreachable (e.g. stale HERE domain) or yielded no IG/FB,
+        // query Apple MapKit JS once to discover the business's current website & phone.
+        const stillMissingSocial = !place.instagram && !place.facebook;
+        if ((data.websiteReachable === false || stillMissingSocial) && !place.appleFallbackTried && !hintUrl && state.place === place) {
+            place.appleFallbackTried = 1;
+            lookupAppleContactsClient(place).then((ap) => {
+                if (!ap || state.place !== place) return;
+                let apChanged = false;
+                if (ap.phone && (!place.phone || data.websiteReachable === false || HC.sourceForPlaceId(place.placeId) === "here")) {
+                    place.applePhone = ap.phone;
+                    if (place.phone !== ap.phone) { place.phone = ap.phone; apChanged = true; }
+                }
+                if (ap.instagram && !place.instagram) { place.instagram = ap.instagram; apChanged = true; }
+                if (ap.facebook && !place.facebook) { place.facebook = ap.facebook; apChanged = true; }
+                if (ap.website && ap.website !== place.website) {
+                    place.appleWebsite = ap.website;
+                    if (!place.website || data.websiteReachable === false) {
+                        place.website = ap.website;
+                        apChanged = true;
+                    }
+                    if (apChanged) renderPlaceContacts(place);
+                    if (!place.instagram || !place.facebook) {
+                        hydratePlaceSocial(place, { force: true });
+                    }
+                } else if (apChanged) {
+                    renderPlaceContacts(place);
+                }
+            });
         }
     });
 }
@@ -1849,10 +1945,14 @@ async function selectCandidate(item, { pan = true } = {}) {
     });
     if (stale()) return false;
     if (backendRes.ok && backendRes.model) {
+        const isHere = HC.sourceForPlaceId(backendRes.model.placeId) === "here";
+        const preferItem = Boolean(item.applePlace && isHere);
         const backendHit = {
             ...backendRes.model,
-            phone: backendRes.model.phone || item.phone || "",
-            website: backendRes.model.website || item.website || "",
+            ...(item.applePlace && item.website ? { appleWebsite: item.website } : {}),
+            ...(item.applePlace && item.phone ? { applePhone: item.phone } : {}),
+            phone: preferItem ? (item.phone || backendRes.model.phone || "") : (backendRes.model.phone || item.phone || ""),
+            website: preferItem ? (item.website || backendRes.model.website || "") : (backendRes.model.website || item.website || ""),
             instagram: backendRes.model.instagram || item.instagram || "",
             facebook: backendRes.model.facebook || item.facebook || "",
         };
@@ -1869,6 +1969,7 @@ async function selectCandidate(item, { pan = true } = {}) {
     setPlace({
         placeId: "",
         osmKey: item.osmKey,
+        ...(item.appleId ? { appleId: item.appleId } : {}),
         name: item.name,
         address: item.address,
         url: googleSearchUrl(item.name, item.address),
@@ -2271,6 +2372,8 @@ function searchAppleNearbyPois(lat, lng, maxDistMeters) {
                         if (!p.name || !Number.isFinite(pLat) || !Number.isFinite(pLng)) return null;
                         const urls = HC.classifyContactUrls(Array.isArray(p.urls) ? p.urls : [p.url || ""]);
                         return {
+                            applePlace: true,
+                            appleId: p.id || "",
                             name: p.name,
                             address: p.formattedAddress || "",
                             phone: HC.formatPhoneDisplay(p.telephone || ""),
@@ -2354,6 +2457,7 @@ function searchAppleCandidates(query, signal) {
                 const urls = HC.classifyContactUrls(Array.isArray(p.urls) ? p.urls : [p.url || ""]);
                 return {
                     applePlace: true,
+                    appleId: p.id || "",
                     isArea,
                     name: p.name || "Place",
                     address: p.formattedAddress || "",
@@ -2656,6 +2760,7 @@ async function initAppleMap(initialToken) {
     }
     amap = new mapkit.Map("map", opts);
     asearch = new mapkit.Search();
+    resolveAppleSearchReady?.(true);
 
     matchMedia("(prefers-color-scheme: dark)").addEventListener("change", (e) => {
         if (amap) amap.colorScheme = e.matches ? mapkit.Map.ColorSchemes.Dark : mapkit.Map.ColorSchemes.Light;
@@ -2682,7 +2787,39 @@ async function initAppleMap(initialToken) {
         const rawSub = (ann.subtitle || "").trim();
         const address = (/^\d+\s+\S/.test(rawSub) || /,\s*[A-Z]{2}\b/.test(rawSub)) ? rawSub : "";
         clickLookupId += 1; // cancel any earlier single-tap lookup
-        selectCandidate({ name, address, lat, lng }, { pan: false });
+        const clickSeq = selectSeq + 1;
+        const candidate = { applePlace: true, name, address, lat, lng };
+        selectCandidate(candidate, { pan: false });
+        if (typeof ann.fetchPlace === "function") {
+            try {
+                ann.fetchPlace((err, ap) => {
+                    if (err || !ap || selectSeq !== clickSeq) return;
+                    const urls = HC.classifyContactUrls(Array.isArray(ap.urls) ? ap.urls : [ap.url || ""]);
+                    const applePhone = HC.formatPhoneDisplay(ap.telephone || "");
+                    if (applePhone) candidate.phone = applePhone;
+                    if (urls.website) candidate.website = urls.website;
+                    if (urls.instagram) candidate.instagram = urls.instagram;
+                    if (urls.facebook) candidate.facebook = urls.facebook;
+                    if (!isPendingLookup && state.place) {
+                        const cur = state.place;
+                        const isHere = HC.sourceForPlaceId(cur.placeId) === "here";
+                        let changed = false;
+                        if (applePhone) {
+                            cur.applePhone = applePhone;
+                            if (!cur.phone || isHere) { cur.phone = applePhone; changed = true; }
+                        }
+                        if (urls.website) {
+                            cur.appleWebsite = urls.website;
+                            if (!cur.website || isHere) { cur.website = urls.website; changed = true; }
+                        }
+                        if (urls.instagram && !cur.instagram) { cur.instagram = urls.instagram; changed = true; }
+                        if (urls.facebook && !cur.facebook) { cur.facebook = urls.facebook; changed = true; }
+                        if (changed) renderPlaceContacts(cur);
+                        if (urls.website && (!cur.instagram || !cur.facebook)) hydratePlaceSocial(cur, { force: true });
+                    }
+                });
+            } catch { /* ignore */ }
+        }
     });
 
     amap.addEventListener("single-tap", (e) => {
@@ -2738,6 +2875,7 @@ async function initMap(tokenPromise, scriptPromise) {
     }
 
     if (!amap) {
+        resolveAppleSearchReady?.(false);
         await initOsmMap();
     }
 
