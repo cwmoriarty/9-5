@@ -2,18 +2,18 @@
 // - Navigations: NetworkFirst with cached offline shell fallback (precached "/")
 // - Versioned static assets & icons: CacheFirst with safe offline fallback
 // - Non-Google /hours/place responses: Stale-While-Revalidate (1h fresh, 7d stale cap, bounded to 80 entries)
-const SHELL_CACHE = "nine-to-five-shell-v18";
+const SHELL_CACHE = "nine-to-five-shell-v20";
 const API_CACHE = "nine-to-five-api-v6";
 const MAX_API_ENTRIES = 80;
 const API_FRESH_MS = 60 * 60 * 1000;
 const API_MAX_STALE_MS = 7 * 24 * 60 * 60 * 1000;
 const PRECACHE_URLS = [
     "/",
-    "./theme.js?v=18",
-    "./app.css?v=18",
-    "./hourscal.js?v=18",
-    "./app.mjs?v=18",
-    "./preview.mjs?v=18",
+    "./theme.js?v=20",
+    "./app.css?v=20",
+    "./hourscal.js?v=20",
+    "./app.mjs?v=20",
+    "./preview.mjs?v=20",
     "./manifest.webmanifest",
     "./favicon.svg",
     "./icon-192.png",

@@ -62,19 +62,6 @@
         return "";
     }
 
-    function parseBundleIds(raw, max = 8) {
-        const parts = String(raw || "").split(",").map((s) => s.trim()).filter(Boolean);
-        const seen = new Set();
-        const out = [];
-        for (const id of parts) {
-            if (!isValidFeedId(id) || seen.has(id)) continue;
-            seen.add(id);
-            out.push(id);
-            if (out.length >= max) break;
-        }
-        return out;
-    }
-
     function googleSearchUrl(name, address) {
         const q = [name, address].filter(Boolean).join(", ");
         return `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(q || "place")}`;
@@ -1733,33 +1720,6 @@
         return `PT${rem}M`;
     }
 
-    function formatShortTime(min) {
-        const m = ((min % 1440) + 1440) % 1440;
-        const h24 = Math.floor(m / 60);
-        const mm = m % 60;
-        const suffix = h24 >= 12 ? "p" : "a";
-        const h12 = h24 % 12 || 12;
-        return mm ? `${h12}:${mm < 10 ? "0" : ""}${mm}${suffix}` : `${h12}${suffix}`;
-    }
-
-    function formatShortDay(ranges) {
-        if (!Array.isArray(ranges) || !ranges.length) return "";
-        if (ranges.length === 1 && ranges[0].start === 0 && ranges[0].end === 1440) return "24h";
-        return ranges.map((r) => `${formatShortTime(r.start)}–${formatShortTime(r.end)}`).join(", ");
-    }
-
-    function groupWeekByDay(days) {
-        const map = new Map();
-        for (let d = 0; d < 7; d++) {
-            const ranges = Array.isArray(days?.[d]) ? days[d] : [];
-            if (!ranges.length) continue;
-            const sig = ranges.map((r) => `${r.start}-${r.end}`).join(",");
-            if (!map.has(sig)) map.set(sig, { sig, ranges, days: [] });
-            map.get(sig).days.push(d);
-        }
-        return [...map.values()];
-    }
-
     function preparePlaceMeta(opts, now, timeZone, today) {
         const name = clean(opts.name).slice(0, 160) || "Place";
         const address = clean(opts.address).slice(0, 240);
@@ -1847,9 +1807,8 @@
     }
 
     /** Append all VEVENT lines for one place directly into `lines` (no double folding or regex scraping). */
-    function appendPlaceEventLines(opts, { timeZone, today, dtstamp, emitEmptyNotice = true, style = "blocks" }, lines) {
+    function appendPlaceEventLines(opts, { timeZone, today, dtstamp, emitEmptyNotice = true }, lines) {
         const meta = preparePlaceMeta(opts, null, timeZone, today);
-        const isAllDayStyle = style === "allday";
         // Anchor DTSTART starting Dec 15 of previous year so active Dec 31 -> Jan 1 overnight shifts are never dropped.
         const anchorStartMs = Date.UTC(today.y - 1, 11, 15);
         const anchorStartDow = new Date(anchorStartMs).getUTCDay();
@@ -1894,60 +1853,32 @@
             };
         };
 
-        if (isAllDayStyle) {
-            const dayGroups = groupWeekByDay(opts.days);
-            for (const g of dayGroups) {
-                eventCount += 1;
-                for (const d of g.days) openWeekdays.add(d);
-                const { baseMs, base } = pickAnchorBase(g.days);
-                const byday = g.days.map((d) => BYDAY[d]).join(",");
-                const shortLabel = formatShortDay(g.ranges);
-                const summaryLabel = `${meta.name} · ${shortLabel}`;
-                lines.push(
-                    "BEGIN:VEVENT",
-                    `UID:${meta.uidHash}-ad-${byday.replace(/,/g, "")}-${hash(g.sig)}@9-5.app`,
-                    `DTSTAMP:${dtstamp}`,
-                    `SEQUENCE:${meta.sequence}`,
-                    `DTSTART;VALUE=DATE:${icsDate(base, 0)}`,
-                    "DURATION:P1D",
-                    `RRULE:FREQ=WEEKLY;BYDAY=${byday}`,
-                );
-                for (const h of meta.holidaysList) {
-                    if (g.days.includes(h.dow) && Date.UTC(h.y, h.m - 1, h.d) > baseMs) {
-                        lines.push(`EXDATE;VALUE=DATE:${icsDate(h, 0)}`);
-                    }
+        const groups = groupWeek(opts.days);
+        for (const g of groups) {
+            eventCount += 1;
+            for (const d of g.days) openWeekdays.add(d);
+            const { baseMs, base } = pickAnchorBase(g.days);
+            const byday = g.days.map((d) => BYDAY[d]).join(",");
+            const is24h = g.start === 0 && g.end === 1440;
+            const summaryLabel = is24h ? `${meta.name} (Open 24h)` : `${meta.name} (Open)`;
+            // Use P1D for 24-hour blocks so DST transitions never cause 1-hour overlaps or gaps.
+            const durProp = is24h ? "DURATION:P1D" : `DURATION:${formatIcsDuration(g.end - g.start)}`;
+            lines.push(
+                "BEGIN:VEVENT",
+                `UID:${meta.uidHash}-${byday.replace(/,/g, "")}-${g.start}-${g.end}@9-5.app`,
+                `DTSTAMP:${dtstamp}`,
+                `SEQUENCE:${meta.sequence}`,
+                icsDateTimeProp("DTSTART", timeZone, base, g.start),
+                durProp,
+                `RRULE:FREQ=WEEKLY;BYDAY=${byday}`,
+            );
+            for (const h of meta.holidaysList) {
+                if (g.days.includes(h.dow) && Date.UTC(h.y, h.m - 1, h.d) > baseMs) {
+                    lines.push(icsDateTimeProp("EXDATE", timeZone, h, g.start));
                 }
-                lines.push(`SUMMARY:${escapeText(summaryLabel)}`);
-                appendEventLocationAndMeta(`${meta.name} — ${formatDay(g.ranges)}`, true);
             }
-        } else {
-            const groups = groupWeek(opts.days);
-            for (const g of groups) {
-                eventCount += 1;
-                for (const d of g.days) openWeekdays.add(d);
-                const { baseMs, base } = pickAnchorBase(g.days);
-                const byday = g.days.map((d) => BYDAY[d]).join(",");
-                const is24h = g.start === 0 && g.end === 1440;
-                const summaryLabel = is24h ? `${meta.name} (Open 24h)` : `${meta.name} (Open)`;
-                // Use P1D for 24-hour blocks so DST transitions never cause 1-hour overlaps or gaps.
-                const durProp = is24h ? "DURATION:P1D" : `DURATION:${formatIcsDuration(g.end - g.start)}`;
-                lines.push(
-                    "BEGIN:VEVENT",
-                    `UID:${meta.uidHash}-${byday.replace(/,/g, "")}-${g.start}-${g.end}@9-5.app`,
-                    `DTSTAMP:${dtstamp}`,
-                    `SEQUENCE:${meta.sequence}`,
-                    icsDateTimeProp("DTSTART", timeZone, base, g.start),
-                    durProp,
-                    `RRULE:FREQ=WEEKLY;BYDAY=${byday}`,
-                );
-                for (const h of meta.holidaysList) {
-                    if (g.days.includes(h.dow) && Date.UTC(h.y, h.m - 1, h.d) > baseMs) {
-                        lines.push(icsDateTimeProp("EXDATE", timeZone, h, g.start));
-                    }
-                }
-                lines.push(`SUMMARY:${escapeText(summaryLabel)}`);
-                appendEventLocationAndMeta(regularHeadline, false);
-            }
+            lines.push(`SUMMARY:${escapeText(summaryLabel)}`);
+            appendEventLocationAndMeta(regularHeadline, false);
         }
 
         // Emit explicit holiday exceptions (all-day Closed notice or modified holiday hours) from yesterday onward.
@@ -1955,33 +1886,19 @@
         for (const h of meta.holidaysList) {
             if (Date.UTC(h.y, h.m - 1, h.d) < noticeCutoffMs) continue;
             if (meta.holidayRanges.length > 0) {
-                if (isAllDayStyle) {
+                for (const r of meta.holidayRanges) {
                     eventCount += 1;
+                    const is24h = r.start === 0 && r.end === 1440;
                     lines.push(
                         "BEGIN:VEVENT",
-                        `UID:${meta.uidHash}-ad-hol-${h.key}@9-5.app`,
+                        `UID:${meta.uidHash}-hol-${h.key}-${r.start}-${r.end}@9-5.app`,
                         `DTSTAMP:${dtstamp}`,
                         `SEQUENCE:${meta.sequence}`,
-                        `DTSTART;VALUE=DATE:${icsDate(h, 0)}`,
-                        `DTEND;VALUE=DATE:${icsDate(h, 1)}`,
-                        `SUMMARY:${escapeText(`${meta.name} · ${formatShortDay(meta.holidayRanges)} (${h.name})`)}`,
+                        icsDateTimeProp("DTSTART", timeZone, h, r.start),
+                        is24h ? "DURATION:P1D" : icsDateTimeProp("DTEND", timeZone, h, r.end),
+                        `SUMMARY:${escapeText(`${meta.name} — Holiday Hours (${h.name})`)}`,
                     );
-                    appendEventLocationAndMeta(`${meta.name} — Holiday hours for ${h.name} (${formatDay(meta.holidayRanges)})`, true);
-                } else {
-                    for (const r of meta.holidayRanges) {
-                        eventCount += 1;
-                        const is24h = r.start === 0 && r.end === 1440;
-                        lines.push(
-                            "BEGIN:VEVENT",
-                            `UID:${meta.uidHash}-hol-${h.key}-${r.start}-${r.end}@9-5.app`,
-                            `DTSTAMP:${dtstamp}`,
-                            `SEQUENCE:${meta.sequence}`,
-                            icsDateTimeProp("DTSTART", timeZone, h, r.start),
-                            is24h ? "DURATION:P1D" : icsDateTimeProp("DTEND", timeZone, h, r.end),
-                            `SUMMARY:${escapeText(`${meta.name} — Holiday Hours (${h.name})`)}`,
-                        );
-                        appendEventLocationAndMeta(`${meta.name} — Holiday hours for ${h.name} (${formatDay([r])})`, false);
-                    }
+                    appendEventLocationAndMeta(`${meta.name} — Holiday hours for ${h.name} (${formatDay([r])})`, false);
                 }
             } else if (openWeekdays.has(h.dow)) {
                 eventCount += 1;
@@ -2018,19 +1935,18 @@
     }
 
     /**
-     * Build an .ics calendar with weekly recurring opening hours (timed blocks or compact all-day bars),
-     * optional holiday exclusions/overrides, RFC 5545 VTIMEZONE, RFC 7986 metadata, and Apple Maps GEO.
-     * opts: { name, address, url, siteUrl, feedUrl, lat, lng, days, timeZone, key, now, refresh, holidays, publicHoliday, calName, style, sequence }
+     * Build an .ics calendar with weekly recurring opening hours, optional holiday
+     * exclusions/overrides, RFC 5545 VTIMEZONE, RFC 7986 metadata, and Apple Maps GEO.
+     * opts: { name, address, url, siteUrl, feedUrl, lat, lng, days, timeZone, key, now, refresh, holidays, publicHoliday, calName, sequence }
      */
     function buildIcs(opts) {
         const timeZone = isValidTimeZone(opts.timeZone) ? opts.timeZone : "UTC";
         const now = opts.now || new Date();
         const today = localToday(now, timeZone);
         const dtstamp = icsUtc(now);
-        const style = opts.style === "allday" ? "allday" : "blocks";
         const safeFeedUrl = sanitizeHttpsUrl(opts.feedUrl);
         const eventLines = [];
-        const { meta } = appendPlaceEventLines(opts, { timeZone, today, dtstamp, emitEmptyNotice: true, style }, eventLines);
+        const { meta } = appendPlaceEventLines(opts, { timeZone, today, dtstamp, emitEmptyNotice: true }, eventLines);
 
         const compactSummary = formatCompactWeek(opts.days);
         const calDesc = `${meta.name} opening hours${compactSummary ? ` (${compactSummary})` : ""}`;
@@ -2042,7 +1958,7 @@
             "PRODID:-//9-5.app//9-5//EN",
             "CALSCALE:GREGORIAN",
             "METHOD:PUBLISH",
-            `UID:cal-${meta.uidHash}${style === "allday" ? "-ad" : ""}@9-5.app`,
+            `UID:cal-${meta.uidHash}@9-5.app`,
             `NAME:${calName}`,
             `X-WR-CALNAME:${calName}`,
             `DESCRIPTION:${escapeText(calDesc)}`,
@@ -2055,111 +1971,9 @@
         if (opts.refresh && REFRESH_RE.test(opts.refresh)) {
             lines.push(`REFRESH-INTERVAL;VALUE=DURATION:${opts.refresh}`, `X-PUBLISHED-TTL:${opts.refresh}`);
         }
-        if (style !== "allday") {
-            const vtzLines = buildVtimezone(timeZone, today.y);
-            if (vtzLines.length) lines.push(...vtzLines);
-        }
+        const vtzLines = buildVtimezone(timeZone, today.y);
+        if (vtzLines.length) lines.push(...vtzLines);
         lines.push(...eventLines, "END:VCALENDAR");
-        return lines.map(foldLine).join("\r\n") + "\r\n";
-    }
-
-    /**
-     * Build a single combined RFC 5545 .ics calendar for multiple places (up to 8).
-     * Deduplicates places & VTIMEZONE blocks across places and emits VEVENTs directly with a single fold pass.
-     */
-    function buildBundleIcs(opts) {
-        const rawPlaces = Array.isArray(opts.places) ? opts.places : [];
-        const seenPlaceKeys = new Set();
-        const places = [];
-        for (const p of rawPlaces) {
-            if (!p || typeof p !== "object") continue;
-            const pk = String(p.key || `${clean(p.name)}|${clean(p.address)}`);
-            if (seenPlaceKeys.has(pk)) continue;
-            seenPlaceKeys.add(pk);
-            places.push(p);
-            if (places.length >= 8) break;
-        }
-        const style = opts.style === "allday" ? "allday" : "blocks";
-        if (places.length === 1) {
-            const p = places[0];
-            return buildIcs({
-                ...p,
-                calName: clean(opts.name).slice(0, 120) || undefined,
-                timeZone: isValidTimeZone(p.timeZone) ? p.timeZone : opts.timeZone,
-                siteUrl: opts.siteUrl || p.siteUrl,
-                feedUrl: opts.feedUrl,
-                now: opts.now,
-                refresh: opts.refresh,
-                holidays: opts.holidays,
-                style,
-            });
-        }
-        const now = opts.now || new Date();
-        const dtstamp = icsUtc(now);
-        const calLabel = clean(opts.name).slice(0, 120) || (places.length ? `9–5 — Saved Places (${places.length})` : "9–5 — Saved Places");
-        const primaryTz = places.map((p) => (isValidTimeZone(p.timeZone) ? p.timeZone : "")).find(Boolean)
-            || (isValidTimeZone(opts.timeZone) ? opts.timeZone : "UTC");
-        const safeFeedUrl = sanitizeHttpsUrl(opts.feedUrl);
-        const placeNames = places.map((p) => clean(p.name)).filter(Boolean);
-        const calDesc = `Opening hours for ${placeNames.join(", ") || "saved places"}`;
-        const bundleUid = hash([...seenPlaceKeys].sort().join("|") || calLabel);
-
-        const lines = [
-            "BEGIN:VCALENDAR",
-            "VERSION:2.0",
-            "PRODID:-//9-5.app//9-5//EN",
-            "CALSCALE:GREGORIAN",
-            "METHOD:PUBLISH",
-            `UID:bundle-${bundleUid}${style === "allday" ? "-ad" : ""}@9-5.app`,
-            `NAME:${escapeText(calLabel)}`,
-            `X-WR-CALNAME:${escapeText(calLabel)}`,
-            `DESCRIPTION:${escapeText(calDesc)}`,
-            `X-WR-CALDESC:${escapeText(calDesc)}`,
-            `X-WR-TIMEZONE:${primaryTz}`,
-            "COLOR:seagreen",
-            "X-APPLE-CALENDAR-COLOR:#2D6A4F",
-        ];
-        if (safeFeedUrl) lines.push(`SOURCE;VALUE=URI:${safeFeedUrl}`);
-        if (opts.refresh && REFRESH_RE.test(opts.refresh)) {
-            lines.push(`REFRESH-INTERVAL;VALUE=DURATION:${opts.refresh}`, `X-PUBLISHED-TTL:${opts.refresh}`);
-        }
-
-        const seenTz = new Set();
-        const todayByTz = new Map();
-        const eventsOut = [];
-
-        for (const p of places) {
-            const tz = isValidTimeZone(p.timeZone) ? p.timeZone : primaryTz;
-            let today = todayByTz.get(tz);
-            if (!today) {
-                today = localToday(now, tz);
-                todayByTz.set(tz, today);
-            }
-            if (style !== "allday" && tz !== "UTC" && !seenTz.has(tz)) {
-                seenTz.add(tz);
-                lines.push(...buildVtimezone(tz, today.y));
-            }
-            appendPlaceEventLines(
-                { ...p, siteUrl: opts.siteUrl || p.siteUrl, feedUrl: opts.feedUrl, holidays: opts.holidays },
-                { timeZone: tz, today, dtstamp, emitEmptyNotice: true, style },
-                eventsOut,
-            );
-        }
-
-        if (eventsOut.length === 0) {
-            return buildIcs({
-                name: calLabel,
-                days: new Array(7).fill(undefined),
-                timeZone: primaryTz,
-                siteUrl: opts.siteUrl,
-                feedUrl: opts.feedUrl,
-                now,
-                refresh: opts.refresh,
-                style,
-            });
-        }
-
-        lines.push(...eventsOut, "END:VCALENDAR");
         return lines.map(foldLine).join("\r\n") + "\r\n";
     }
 
@@ -2168,7 +1982,6 @@
         clean,
         isValidFeedId,
         sourceForPlaceId,
-        parseBundleIds,
         googleSearchUrl,
         sitePlaceUrl,
         inferHolidayMode,
@@ -2204,7 +2017,6 @@
         upcomingHolidays,
         holidayOnDateKey,
         buildIcs,
-        buildBundleIcs,
         slugify,
         hash,
     };

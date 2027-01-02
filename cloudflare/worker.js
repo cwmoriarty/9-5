@@ -1,7 +1,7 @@
 // Cloudflare Edge Worker serving https://9-5.app and https://www.9-5.app
 // - Static assets (`public/*`) served via Workers Static Assets (0 Worker invocations, 0 origin egress)
 // - Durable place cache & negative cache via Cloudflare D1 (`HOURS_DB`), with read-only `HOURS_KV` fallback
-// - Edge-synthesized RFC 5545 .ics feeds (single, bundle, and stateless /hours/custom.ics) with weak ETag/304
+// - Edge-synthesized RFC 5545 .ics feeds with weak ETag/304
 // - Direct Cloud Run origin with `X-Origin-Secret` auth, rate limits, daily D1 GC, and verified OG rewriting
 import HC from "./hourscal.js";
 
@@ -46,7 +46,7 @@ const PLACE_KV_PREFIX = "p9:";
 // Stable D1 query_cache namespace (bump only on breaking schema changes so deploys keep D1 warm).
 const D1_QUERY_VER = "q12";
 // PoP Edge Cache namespace (safe to bump on Worker releases without invalidating D1).
-const EDGE_CACHE_VER = "e15";
+const EDGE_CACHE_VER = "e16";
 
 const TTL_PLACE_OPEN_SEC = 180 * 86400;       // 180 days D1 query_cache for OSM/HERE places with hours
 const TTL_PLACE_EMPTY_SEC = 14 * 86400;       // 14 days for 200 places with no listed hours
@@ -452,7 +452,6 @@ async function extractAndCacheWebsiteSocial(env, websiteUrl, placeName, ctx, ver
 }
 
 const isValidFeedId = HC.isValidFeedId;
-const parseBundleIds = HC.parseBundleIds;
 const sitePlaceUrl = HC.sitePlaceUrl;
 const isGooglePlaceId = (id) => HC.sourceForPlaceId(id) === "google";
 const isOsmPlaceId = (id) => HC.sourceForPlaceId(id) === "osm";
@@ -520,16 +519,6 @@ function normText(raw, maxLen, lower = true) {
     return (lower ? s.toLowerCase() : s).slice(0, maxLen);
 }
 
-/** Preserve line breaks for custom schedules while stripping unsafe control characters. */
-function normMultilineText(raw, maxLen) {
-    return String(raw || "")
-        .normalize("NFC")
-        .replace(/\r\n?/g, "\n")
-        .replace(/[\x00-\x09\x0b-\x1f\x7f]/g, " ")
-        .trim()
-        .slice(0, maxLen);
-}
-
 function parseCoord(raw) {
     if (raw === null || raw === undefined) return NaN;
     const s = String(raw).trim();
@@ -545,30 +534,15 @@ function normalizeHolidays(raw) {
     return hol === "none" || HC.isHolidayMode(hol) ? hol : "";
 }
 
-function normalizeStyle(raw) {
-    return normText(raw, 16, true) === "allday" ? "allday" : "blocks";
-}
-
 function canonicalCacheQuery(path, searchParams, isIcs) {
     const out = new URLSearchParams();
     if (isIcs) {
-        if (path === "/hours/bundle.ics") {
-            const ids = parseBundleIds(searchParams.get("ids"))
-                .filter((id) => !isGooglePlaceId(id))
-                .sort();
-            if (ids.length) out.set("ids", ids.join(","));
-            const tz = normText(searchParams.get("tz"), 64, false);
-            if (tz && SAFE_TZ_RE.test(tz)) out.set("tz", tz);
-            const name = normText(searchParams.get("name"), 120, false);
-            if (name) out.set("name", name);
-        } else if (OSM_ICS_PATH_RE.test(path)) {
+        if (OSM_ICS_PATH_RE.test(path)) {
             const tz = normText(searchParams.get("tz"), 64, false);
             if (tz && SAFE_TZ_RE.test(tz)) out.set("tz", tz);
         }
         const hol = normalizeHolidays(searchParams.get("holidays"));
         if (hol) out.set("holidays", hol);
-        const style = normalizeStyle(searchParams.get("style"));
-        if (style === "allday") out.set("style", "allday");
     } else if (path === "/hours/place") {
         const placeId = normText(searchParams.get("placeId"), 300, false);
         if (placeId) {
@@ -711,60 +685,6 @@ async function dbGetPlace(env, placeId) {
     return null;
 }
 
-async function dbGetPlacesBatch(env, ids) {
-    const out = new Map();
-    const safeIds = ids.filter((id) => id && !isGooglePlaceId(id));
-    if (!safeIds.length) return out;
-    if (env.HOURS_DB) {
-        try {
-            const placeholders = safeIds.map((_, i) => `?${i + 1}`).join(",");
-            const res = await env.HOURS_DB
-                .prepare(`SELECT place_id, json, source, has_hours, updated_at FROM places WHERE place_id IN (${placeholders})`)
-                .bind(...safeIds)
-                .all();
-            for (const row of res?.results || []) {
-                try {
-                    out.set(row.place_id, { place: JSON.parse(row.json), hasHours: Boolean(row.has_hours), updatedAt: row.updated_at });
-                } catch { /* ignore malformed row */ }
-            }
-        } catch { /* fall through */ }
-    }
-    const missing = safeIds.filter((id) => !out.has(id));
-    if (missing.length && env.HOURS_KV) {
-        try {
-            const kvHits = await Promise.all(missing.map((id) => env.HOURS_KV.get(PLACE_KV_PREFIX + id).catch(() => null)));
-            kvHits.forEach((raw, i) => {
-                if (!raw) return;
-                try {
-                    out.set(missing[i], { place: JSON.parse(raw), hasHours: true, updatedAt: 0 });
-                } catch { /* ignore */ }
-            });
-        } catch { /* ignore */ }
-    }
-    return out;
-}
-
-async function dbGetNegativeIds(env, ids) {
-    const neg = new Set();
-    if (!env.HOURS_DB || !ids.length) return neg;
-    const keys = ids.map((id) => `${D1_QUERY_VER}:missing-id:${id}`);
-    const nowSec = Math.floor(Date.now() / 1000);
-    try {
-        const placeholders = keys.map((_, i) => `?${i + 1}`).join(",");
-        const res = await env.HOURS_DB
-            .prepare(`SELECT cache_key FROM query_cache WHERE cache_key IN (${placeholders}) AND status = 404 AND expires_at > ?${keys.length + 1}`)
-            .bind(...keys, nowSec)
-            .all();
-        const prefix = `${D1_QUERY_VER}:missing-id:`;
-        for (const row of res?.results || []) {
-            if (typeof row.cache_key === "string" && row.cache_key.startsWith(prefix)) {
-                neg.add(row.cache_key.slice(prefix.length));
-            }
-        }
-    } catch { /* ignore */ }
-    return neg;
-}
-
 async function dbStorePlaceAndQuery(env, { cacheKey, placeId, bodyText, source, hasHours, ttlSec }) {
     if (!env.HOURS_DB || source === "google") return;
     const nowSec = Math.floor(Date.now() / 1000);
@@ -852,7 +772,6 @@ async function invalidatePlaceEdgeCaches(edgeCache, placeId) {
     const keys = [
         `${EDGE_CACHE_VER}:/hours/place?placeId=${encodeURIComponent(placeId)}`,
         `${EDGE_CACHE_VER}:/hours/${encodeURIComponent(placeId)}.ics`,
-        `${EDGE_CACHE_VER}:/hours/${encodeURIComponent(placeId)}.ics?style=allday`,
     ];
     await Promise.all(keys.map(async (k) => {
         try {
@@ -872,11 +791,9 @@ function buildEdgeIcsFromPlace(place, rawId, searchParams) {
             ? requestedTz
             : HC.offsetToTimeZone(place.utcOffsetMinutes));
     const holidays = normalizeHolidays(searchParams.get("holidays"));
-    const style = normalizeStyle(searchParams.get("style"));
     const feedQs = new URLSearchParams();
     if (isOsm && timeZone && timeZone !== "UTC") feedQs.set("tz", timeZone);
     if (holidays) feedQs.set("holidays", holidays);
-    if (style === "allday") feedQs.set("style", "allday");
     const feedQuery = feedQs.toString();
     const feedUrl = `https://9-5.app/hours/${encodeURIComponent(rawId)}.ics${feedQuery ? `?${feedQuery}` : ""}`;
     const safeWebsite = place.websiteStatus === "dead" ? "" : place.website;
@@ -897,7 +814,6 @@ function buildEdgeIcsFromPlace(place, rawId, searchParams) {
         key: rawId,
         refresh: "P1D",
         holidays,
-        style,
         publicHoliday: place.publicHoliday,
     });
 }
@@ -1119,55 +1035,7 @@ export default {
             return new Response(isHead ? null : JSON.stringify({ url: current }), { status: 200, headers: h });
         }
 
-        // ---------- 2. Stateless /hours/custom.ics for manually entered/edited hours (0 DB/origin cost) ----------
-        if (path === "/hours/custom.ics" && (request.method === "GET" || isHead)) {
-            const name = normText(url.searchParams.get("name"), 140, false) || "Custom Place";
-            const address = normText(url.searchParams.get("addr"), 200, false);
-            const rawHours = normMultilineText(url.searchParams.get("h"), 500);
-            const tzRaw = normText(url.searchParams.get("tz"), 64, false);
-            const timeZone = HC.isValidTimeZone(tzRaw) ? tzRaw : "UTC";
-            const holidays = normalizeHolidays(url.searchParams.get("holidays"));
-            const style = normalizeStyle(url.searchParams.get("style"));
-            const osmParsed = HC.parseOsmOpeningHoursFull(rawHours);
-            const weekParsed = osmParsed ? null : HC.parseWeek(rawHours);
-            const days = osmParsed?.days || (weekParsed?.found ? weekParsed.days : null);
-            if (!days || !HC.hasOpenHours(days, osmParsed?.publicHoliday)) {
-                const errH = baseHeaders("text/plain; charset=utf-8", "no-store");
-                applyApiCors(request, errH, true);
-                return new Response("Missing or invalid hours parameter", { status: 400, headers: errH });
-            }
-            const feedQs = new URLSearchParams({ name, h: rawHours, tz: timeZone });
-            if (address) feedQs.set("addr", address);
-            if (holidays) feedQs.set("holidays", holidays);
-            if (style === "allday") feedQs.set("style", "allday");
-            const feedUrl = `https://9-5.app/hours/custom.ics?${feedQs.toString()}`;
-            const ics = HC.buildIcs({
-                name,
-                address,
-                url: HC.googleSearchUrl(name, address),
-                siteUrl: "https://9-5.app/",
-                feedUrl,
-                days,
-                timeZone,
-                key: `custom:${name}|${address}|${rawHours}`,
-                refresh: "P1D",
-                holidays,
-                style,
-                publicHoliday: osmParsed?.publicHoliday,
-            });
-            return respondIcsWithEtag(
-                request,
-                ics,
-                "EDGE-CUSTOM",
-                "public, max-age=86400, s-maxage=604800",
-                null,
-                null,
-                ctx,
-                isHead,
-            );
-        }
-
-        // ---------- 2b. Social & fallback phone extraction for verified business websites ----------
+        // ---------- 2. Social & fallback phone extraction for verified business websites ----------
         if (isSocial && (request.method === "GET" || isHead)) {
             const h = baseHeaders("application/json; charset=utf-8", "no-store");
             if (!applyApiCors(request, h, false) || !isAllowedBrowserRequest(request, ALLOWED_ORIGINS)) {
@@ -1405,23 +1273,8 @@ export default {
                 return new Response(JSON.stringify({ error: "Rate limit exceeded" }), { status: 429, headers: rlH });
             }
 
-            const isBundleIcs = path === "/hours/bundle.ics";
             let rawIcsId = "";
-            let bundleIds = [];
-            if (isBundleIcs) {
-                const parsedIds = parseBundleIds(url.searchParams.get("ids"));
-                if (parsedIds.length === 0) {
-                    const errH = baseHeaders("text/plain; charset=utf-8", "no-store");
-                    applyApiCors(request, errH, true);
-                    return new Response("Missing valid place ids", { status: 400, headers: errH });
-                }
-                bundleIds = parsedIds.filter((id) => !isGooglePlaceId(id)).sort();
-                if (bundleIds.length === 0) {
-                    const errH = baseHeaders("text/plain; charset=utf-8", "no-store");
-                    applyApiCors(request, errH, true);
-                    return new Response("Google-sourced places cannot be bundled in live feeds; download .ics instead", { status: 400, headers: errH });
-                }
-            } else if (isIcs) {
+            if (isIcs) {
                 const m = /^\/hours\/([^/]+)\.ics$/.exec(path);
                 if (m) {
                     try { rawIcsId = decodeURIComponent(m[1]); } catch { rawIcsId = ""; }
@@ -1454,7 +1307,7 @@ export default {
             }
 
             // Google Place IDs must never be cached persistently (Google Maps Platform ToS §3.2.3(b)).
-            const bypassPersistentCache = (isIcs && !isBundleIcs && isGooglePlaceId(rawIcsId))
+            const bypassPersistentCache = (isIcs && isGooglePlaceId(rawIcsId))
                 || (path === "/hours/place" && isGooglePlaceId((url.searchParams.get("placeId") || "").trim()));
 
             const canonicalSearch = canonicalCacheQuery(path, url.searchParams, isIcs);
@@ -1484,7 +1337,7 @@ export default {
             }
 
             // 3b. Single .ics synthesis directly from D1 `places` (+ SWR background refresh, + D1 backfill on miss!)
-            if (isIcs && !isBundleIcs && !bypassPersistentCache) {
+            if (isIcs && !bypassPersistentCache) {
                 let hit = await dbGetPlace(env, rawIcsId);
                 let cacheState = "EDGE-GEN";
                 if (hit?.place) {
@@ -1541,129 +1394,7 @@ export default {
                 }
             }
 
-            // 3c. Bundle .ics synthesis from single D1 batch query + negative cache + partial recovery for missing IDs
-            if (isBundleIcs) {
-                const cachedMap = await dbGetPlacesBatch(env, bundleIds);
-                for (const [pid, entry] of cachedMap.entries()) {
-                    maybeRefreshPlaceBackground(env, ctx, request, pid, entry);
-                }
-                const allMissing = bundleIds.filter((id) => !cachedMap.has(id));
-                let partialFailure = false;
-
-                if (allMissing.length > 0) {
-                    const negIds = await dbGetNegativeIds(env, allMissing);
-                    const toFetch = allMissing.filter((id) => !negIds.has(id));
-                    if (negIds.size > 0) partialFailure = true;
-
-                    if (toFetch.length > 0) {
-                        const fetched = await Promise.allSettled(toFetch.map(async (id) => {
-                            const res = await fetch(`${ORIGIN}/hours/place?placeId=${encodeURIComponent(id)}`, {
-                                method: "GET",
-                                headers: originHeaders(request, env, "application/json"),
-                            });
-                            if (res.status === 404) {
-                                await res.body?.cancel().catch(() => {});
-                                ctx.waitUntil(dbStoreNegativeQuery(env, `${D1_QUERY_VER}:missing-id:${id}`));
-                                return null;
-                            }
-                            if (res.status !== 200) {
-                                await res.body?.cancel().catch(() => {});
-                                return null;
-                            }
-                            const text = await res.text();
-                            const parsed = JSON.parse(text);
-                            const src = res.headers.get("X-Hours-Source") || HC.sourceForPlaceId(parsed?.placeId || id);
-                            if (src !== "google" && parsed && Array.isArray(parsed.days)) {
-                                const hasHours = parsed.days.some((d) => Array.isArray(d) && d.length > 0);
-                                ctx.waitUntil(dbStorePlaceAndQuery(env, {
-                                    cacheKey: `${D1_QUERY_VER}:/hours/place?placeId=${encodeURIComponent(id)}`,
-                                    placeId: id,
-                                    bodyText: text,
-                                    source: src,
-                                    hasHours,
-                                    ttlSec: hasHours ? TTL_PLACE_OPEN_SEC : TTL_PLACE_EMPTY_SEC,
-                                }));
-                            }
-                            return { id, place: parsed };
-                        }));
-                        for (const r of fetched) {
-                            if (r.status === "fulfilled" && r.value?.place) {
-                                cachedMap.set(r.value.id, { place: r.value.place, hasHours: true, updatedAt: Math.floor(Date.now() / 1000) });
-                            } else {
-                                partialFailure = true;
-                            }
-                        }
-                    }
-                }
-
-                const orderedPlaces = [];
-                const reqTz = normText(url.searchParams.get("tz"), 64, false);
-                const fallbackTz = HC.isValidTimeZone(reqTz) ? reqTz : "UTC";
-                for (const id of bundleIds) {
-                    const entry = cachedMap.get(id);
-                    if (!entry?.place || !Array.isArray(entry.place.days)) {
-                        partialFailure = true;
-                        continue;
-                    }
-                    const p = entry.place;
-                    const tz = HC.isValidTimeZone(p.timeZone)
-                        ? p.timeZone
-                        : (isOsmPlaceId(id) ? fallbackTz : HC.offsetToTimeZone(p.utcOffsetMinutes));
-                    orderedPlaces.push({
-                        name: p.name,
-                        address: p.address,
-                        url: p.url,
-                        phone: p.phone,
-                        website: p.websiteStatus === "dead" ? "" : p.website,
-                        instagram: p.instagram,
-                        facebook: p.facebook,
-                        siteUrl: sitePlaceUrl(p.name, id),
-                        lat: p.lat,
-                        lng: p.lng,
-                        days: p.days.map((r) => (r == null ? undefined : r)),
-                        timeZone: tz,
-                        key: id,
-                        publicHoliday: p.publicHoliday,
-                    });
-                }
-
-                if (orderedPlaces.length === 0) {
-                    const errH = baseHeaders("text/plain; charset=utf-8", "no-store");
-                    applyApiCors(request, errH, true);
-                    return new Response(isHead ? null : "No places found", { status: 404, headers: errH });
-                }
-
-                const holidays = normalizeHolidays(url.searchParams.get("holidays"));
-                const style = normalizeStyle(url.searchParams.get("style"));
-                const bundleName = normText(url.searchParams.get("name"), 120, false);
-                const feedUrl = `https://9-5.app/hours/bundle.ics${canonicalSearch}`;
-                const siteQs = new URLSearchParams({ bundle: bundleIds.join(",") });
-                if (bundleName) siteQs.set("name", bundleName);
-                if (holidays) siteQs.set("holidays", holidays);
-                if (style === "allday") siteQs.set("style", "allday");
-                const synthesized = HC.buildBundleIcs({
-                    name: bundleName,
-                    places: orderedPlaces,
-                    timeZone: fallbackTz,
-                    siteUrl: `https://9-5.app/?${siteQs.toString()}`,
-                    feedUrl,
-                    refresh: "P1D",
-                    holidays,
-                    style,
-                });
-                return respondIcsWithEtag(
-                    request,
-                    synthesized,
-                    allMissing.length === 0 ? "EDGE-GEN" : "EDGE-MIX",
-                    partialFailure ? "no-store" : "public, max-age=86400, s-maxage=604800",
-                    partialFailure ? null : edgeCache,
-                    partialFailure ? null : edgeCacheReq,
-                    ctx,
-                    isHead,
-                );
-            }
-
-            // 3d. JSON API (`/hours/place`, `/hours/resolve`): check D1 `query_cache` (JOINed with `places`)
+            // 3c. JSON API (`/hours/place`, `/hours/resolve`): check D1 `query_cache` (JOINed with `places`)
             if (isPlaceOrResolve && !bypassPersistentCache) {
                 const qHit = await dbGetQuery(env, d1Key);
                 if (qHit) {
@@ -1860,29 +1591,12 @@ export default {
                 cfGeo = `${cfLat.toFixed(2)},${cfLng.toFixed(2)}`;
             }
 
-            const qBundle = parseBundleIds(url.searchParams.get("bundle")).filter((id) => !isGooglePlaceId(id));
             const qPlace = normText(url.searchParams.get("place"), 300, false);
             const qHol = normalizeHolidays(url.searchParams.get("holidays"));
             let ogMeta = null;
 
             // Only rewrite OG tags from verified cached D1/KV place records (never interpolate untrusted ?name=).
-            if (qBundle.length >= 1) {
-                const map = await dbGetPlacesBatch(env, qBundle);
-                const names = qBundle.map((id) => map.get(id)?.place?.name).filter(Boolean).map(HC.clean);
-                if (names.length > 0) {
-                    const headNames = names.slice(0, 2).join(", ");
-                    const extra = names.length > 2 ? ` + ${names.length - 2} more` : "";
-                    const title = `${headNames}${extra} — Opening Hours · 9–5`;
-                    const description = `${names.join(", ")} — Opening hours on your calendar without blocking your time.`;
-                    const shareQs = new URLSearchParams({ bundle: qBundle.join(",") });
-                    if (qHol) shareQs.set("holidays", qHol);
-                    ogMeta = {
-                        title: title.slice(0, 120),
-                        description: description.slice(0, 240),
-                        pageUrl: `https://9-5.app/?${shareQs.toString()}`,
-                    };
-                }
-            } else if (qPlace && isValidFeedId(qPlace) && !isGooglePlaceId(qPlace)) {
+            if (qPlace && isValidFeedId(qPlace) && !isGooglePlaceId(qPlace)) {
                 const hit = await dbGetPlace(env, qPlace);
                 const place = hit?.place;
                 if (place?.name) {

@@ -119,21 +119,6 @@ test("builds an .ics with weekly RRULEs, VTIMEZONE, GEO/Apple Maps card, color, 
     }).replace(/\r\n /g, "");
     assert.match(open24, /DURATION:P1D\r\n/);
     assert.doesNotMatch(open24, /\r\nGEO:/);
-
-    // Compact style="allday" mode emits VALUE=DATE bars with hours in SUMMARY
-    const allDayIcs = HC.buildIcs({
-        name: "Atomic Cafe",
-        days: HC.parseWeek(BEVERLY).days,
-        timeZone: "America/New_York",
-        style: "allday",
-        holidays: "major",
-        now: NOW,
-    }).replace(/\r\n /g, "");
-    assert.match(allDayIcs, /UID:cal-[0-9a-f]{8}-ad@9-5\.app\r\n/);
-    assert.match(allDayIcs, /DTSTART;VALUE=DATE:20251215\r\nDURATION:P1D\r\nRRULE:FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR\r\n/);
-    assert.match(allDayIcs, /EXDATE;VALUE=DATE:20261225\r\n/);
-    assert.match(allDayIcs, /SUMMARY:Atomic Cafe · 9:30a–6p\r\n/);
-    assert.doesNotMatch(allDayIcs, /BEGIN:VTIMEZONE/);
 });
 
 test("buildVtimezone handles ALL supported IANA zones including DST, non-DST, abolished-DST, lunar DST, and UTC+13/+14", () => {
@@ -347,33 +332,7 @@ test("time zone helpers, NFC clean, hasOpenHours, and RFC 5545 non-empty fallbac
     assert.match(closedIcs, /TRANSP:TRANSPARENT/);
 });
 
-test("buildBundleIcs merges multiple places with deduplicated VTIMEZONEs and valid folding", () => {
-    const daysA = HC.parseWeek("Monday, 9 AM to 5 PM; Tuesday, 9 AM to 5 PM").days;
-    const daysB = HC.parseWeek("Wednesday, 8 AM to 4 PM").days;
-    const bundleIcs = HC.buildBundleIcs({
-        places: [
-            { name: "East Shop", address: "1 Main St", lat: 42.55, lng: -70.88, days: daysA, timeZone: "America/New_York", key: "here:east" },
-            { name: "East Cafe", address: "2 Main St", lat: 42.56, lng: -70.89, days: daysB, timeZone: "America/New_York", key: "here:east2" },
-            { name: "West Bakery", address: "3 Coast Hwy", lat: 34.05, lng: -118.24, days: daysB, timeZone: "America/Los_Angeles", key: "here:west" },
-        ],
-        feedUrl: "https://9-5.app/hours/bundle.ics?ids=here:east,here:east2,here:west",
-        now: NOW,
-        refresh: "PT12H",
-        holidays: "ca",
-    });
-    const unfolded = bundleIcs.replace(/\r\n /g, "");
-    assert.match(unfolded, /X-WR-CALNAME:9–5 — Saved Places \(3\)\r\n/);
-    assert.equal((unfolded.match(/BEGIN:VTIMEZONE/g) || []).length, 2); // NY deduplicated + LA
-    assert.match(unfolded, /SUMMARY:East Shop \(Open\)\r\n/);
-    assert.match(unfolded, /SUMMARY:East Cafe \(Open\)\r\n/);
-    assert.match(unfolded, /SUMMARY:West Bakery \(Open\)\r\n/);
-    assert.match(unfolded, /Canada statutory holidays/);
-    for (const line of bundleIcs.split("\r\n")) {
-        assert.ok(Buffer.byteLength(line) <= 75, `line too long: ${line}`);
-    }
-});
-
-test("canonical ID, bundle, URL helpers and UTF-8 line folding", () => {
+test("canonical ID, URL helpers and UTF-8 line folding", () => {
     assert.equal(HC.isValidFeedId("osm-node-123456"), true);
     assert.equal(HC.isValidFeedId("here:pds:place:840drtd5-abc"), true);
     assert.equal(HC.isValidFeedId("ChIJpYzGhB8U44kRyEwhZcWP73M"), true);
@@ -382,10 +341,6 @@ test("canonical ID, bundle, URL helpers and UTF-8 line folding", () => {
     assert.equal(HC.sourceForPlaceId("here:pds:place:840drtd5-abc"), "here");
     assert.equal(HC.sourceForPlaceId("ChIJpYzGhB8U44kRyEwhZcWP73M"), "google");
     assert.equal(HC.sourceForPlaceId("short"), "");
-    assert.deepEqual(
-        HC.parseBundleIds("osm-node-1, bad/id, osm-node-1, here:pds:place:840drtd5-abc", 8),
-        ["osm-node-1", "here:pds:place:840drtd5-abc"],
-    );
     assert.equal(HC.googleSearchUrl("Atomic Cafe", "Beverly, MA"), "https://www.google.com/maps/search/?api=1&query=Atomic%20Cafe%2C%20Beverly%2C%20MA");
     assert.equal(HC.sitePlaceUrl("Atomic Cafe", "here:pds:place:12345678"), "https://9-5.app/?name=Atomic+Cafe&place=here%3Apds%3Aplace%3A12345678");
 

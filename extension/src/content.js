@@ -1,6 +1,6 @@
 /*
  * Google Maps content script: adds "Add hours to calendar" on place pages
- * and shows a dialog for Apple Calendar, Google Calendar, Outlook, and .ics download.
+ * and shows a dialog for Apple Calendar, Google Calendar, and Outlook.
  */
 (() => {
     "use strict";
@@ -253,21 +253,6 @@
 
     // ---------- Calendar actions ----------
 
-    async function copyToClipboard(text) {
-        try {
-            await navigator.clipboard.writeText(text);
-            return true;
-        } catch {
-            const ta = document.createElement("textarea");
-            ta.value = text;
-            ta.setAttribute("readonly", "");
-            ta.style.cssText = "position:fixed;top:0;opacity:0";
-            document.body.append(ta);
-            ta.select();
-            try { return document.execCommand("copy"); } catch { return false; } finally { ta.remove(); }
-        }
-    }
-
     function downloadIcs(text, filename) {
         const blob = new Blob([text], { type: "text/calendar;charset=utf-8" });
         const url = URL.createObjectURL(blob);
@@ -281,7 +266,7 @@
         setTimeout(() => URL.revokeObjectURL(url), 10000);
     }
 
-    function buildFile(place, timeZone, holidays, style) {
+    function buildFile(place, timeZone, holidays) {
         return HC.buildIcs({
             name: place.name,
             address: place.address,
@@ -297,32 +282,12 @@
             timeZone,
             key: place.ftid || `${place.name}|${place.address}`,
             holidays,
-            style,
         });
     }
 
-    function buildCustomFeed(base, place, timeZone, holidays, style) {
-        const compactSpec = [1, 2, 3, 4, 5, 6, 0]
-            .map((d) => `${HC.DAY_NAMES[d]}, ${HC.formatDay(place.week.days[d])}`)
-            .join("; ")
-            .slice(0, 380);
-        const qs = new URLSearchParams({ name: place.name, h: compactSpec, tz: timeZone });
-        if (place.address) qs.set("addr", place.address);
-        if (HC.isHolidayMode(holidays)) qs.set("holidays", holidays);
-        if (style === "allday") qs.set("style", "allday");
-        const https = `${base}/hours/custom.ics?${qs.toString()}`;
-        return {
-            placeId: "",
-            https,
-            webcal: https.replace(/^https:/, "webcal:"),
-            outlook: `https://outlook.live.com/calendar/0/addfromweb?url=${encodeURIComponent(https)}&name=${encodeURIComponent(`${place.name} — Hours`)}`,
-            siteUrl: `${base}/?${qs.toString()}`,
-        };
-    }
-
-    async function resolveFeed(place, timeZone, holidays, style, resolveCache) {
+    async function resolveFeed(place, timeZone, holidays, resolveCache) {
         const base = HC.sanitizeHttpsUrl(CONFIG.backendUrl).replace(/\/+$/, "");
-        if (!base) throw new Error("Invalid backend URL");
+        if (!base) return null;
 
         let placeId = resolveCache.placeId;
         if (placeId === undefined) {
@@ -353,14 +318,11 @@
             resolveCache.placeId = placeId;
         }
 
-        // Fall back seamlessly to stateless /hours/custom.ics using the scraped hours when a listing is Google-only.
-        if (!placeId) {
-            return buildCustomFeed(base, place, timeZone, holidays, style);
-        }
+        if (!placeId) return null;
 
         const qs = new URLSearchParams();
+        if (placeId.startsWith("osm-") && HC.isValidTimeZone(timeZone)) qs.set("tz", timeZone);
         if (HC.isHolidayMode(holidays)) qs.set("holidays", holidays);
-        if (style === "allday") qs.set("style", "allday");
         const qStr = qs.toString();
         const https = `${base}/hours/${encodeURIComponent(placeId)}.ics${qStr ? `?${qStr}` : ""}`;
         return {
@@ -403,7 +365,6 @@
         table { width: 100%; border-collapse: collapse; margin: 14px 0; }
         td { padding: 3px 0; vertical-align: top; }
         td:first-child { width: 7.5em; color: var(--muted); }
-        .row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
         label { display: block; color: var(--muted); font-size: 12px; margin: 10px 0 4px; }
         input, select { box-sizing: border-box; width: 100%; font: inherit; color: var(--fg); background: var(--bg);
             border: 1px solid var(--line); border-radius: 8px; padding: 6px 8px; }
@@ -509,15 +470,9 @@
         if (HC.isHolidayMode(prefs.holidays)) holidaySelect.value = prefs.holidays;
         holidaySelect.addEventListener("change", () => saveExtPrefs({ holidays: holidaySelect.value }));
 
-        const styleSelect = el("select", { id: "hourscal-style" },
-            el("option", { value: "blocks" }, "Timed"),
-            el("option", { value: "allday" }, "All-day"));
-        if (prefs.style === "allday") styleSelect.value = "allday";
-        styleSelect.addEventListener("change", () => saveExtPrefs({ style: styleSelect.value }));
-
-        const controlsRow = el("div", { class: "row2" },
-            el("div", {}, el("label", { for: "hourscal-style" }, "Style"), styleSelect),
-            el("div", {}, el("label", { for: "hourscal-holidays" }, "Holidays"), holidaySelect));
+        const holidayField = el("div", {},
+            el("label", { for: "hourscal-holidays" }, "Holidays"),
+            holidaySelect);
 
         const note = el("p", { class: "note", role: "status" });
         const resolveCache = {};
@@ -525,12 +480,14 @@
         const appleBtn = el("button", { onclick: () => run("apple") }, "Apple");
         const googleBtn = el("button", { class: "primary", onclick: () => run("google") }, "Google");
         const outlookBtn = el("button", { onclick: () => run("outlook") }, "Outlook");
-        const downloadLocal = () => {
+        const downloadLocal = (target) => {
             const tz = tzInput.value.trim();
             if (!HC.isValidTimeZone(tz)) throw new Error(`Unknown time zone "${tz}"`);
-            downloadIcs(buildFile(place, tz, holidaySelect.value, styleSelect.value), `${HC.slugify(place.name)}-hours.ics`);
+            downloadIcs(buildFile(place, tz, holidaySelect.value), `${HC.slugify(place.name)}-hours.ics`);
             note.className = "note";
-            note.textContent = "Downloaded .ics file.";
+            note.textContent = target === "google"
+                ? "Import the downloaded file in Google Calendar."
+                : (target === "outlook" ? "Import the downloaded file in Outlook." : "Downloaded calendar file.");
         };
         const setBusy = (next) => {
             busy = next;
@@ -544,39 +501,37 @@
             note.className = "note";
             const tz = tzInput.value.trim();
             const holidays = holidaySelect.value;
-            const style = styleSelect.value;
             try {
                 if (!HC.isValidTimeZone(tz)) throw new Error(`Unknown time zone "${tz}"`);
                 if (subscribe) {
                     setBusy(true);
                     note.textContent = "Preparing calendar…";
-                    const feed = await resolveFeed(place, tz, holidays, style, resolveCache);
+                    const feed = await resolveFeed(place, tz, holidays, resolveCache);
                     if (seq !== openSeq || !dialog.open) return;
-                    if (target === "apple") {
-                        location.href = feed.webcal;
-                        note.textContent = "Opened Apple Calendar.";
-                    } else if (target === "copy") {
-                        const ok = await copyToClipboard(feed.https);
-                        note.textContent = ok ? "Feed URL copied." : feed.https;
-                    } else {
-                        const url = target === "outlook"
-                            ? feed.outlook
-                            : `https://calendar.google.com/calendar/r?cid=${encodeURIComponent(feed.webcal)}`;
-                        const win = window.open(url, "_blank", "noopener,noreferrer");
-                        const label = target === "outlook" ? "Outlook" : "Google Calendar";
-                        if (win) {
-                            note.textContent = `Opened ${label}.`;
+                    if (feed) {
+                        if (target === "apple") {
+                            location.href = feed.webcal;
+                            note.textContent = "Opened Apple Calendar.";
                         } else {
-                            note.replaceChildren(
-                                "Pop-up blocked — ",
-                                el("a", { href: url, target: "_blank", rel: "noopener noreferrer" }, `open ${label} ↗`),
-                                ".",
-                            );
+                            const url = target === "outlook"
+                                ? feed.outlook
+                                : `https://calendar.google.com/calendar/r?cid=${encodeURIComponent(feed.webcal)}`;
+                            const win = window.open(url, "_blank", "noopener,noreferrer");
+                            const label = target === "outlook" ? "Outlook" : "Google Calendar";
+                            if (win) {
+                                note.textContent = `Opened ${label}.`;
+                            } else {
+                                note.replaceChildren(
+                                    "Pop-up blocked — ",
+                                    el("a", { href: url, target: "_blank", rel: "noopener noreferrer" }, `open ${label} ↗`),
+                                    ".",
+                                );
+                            }
                         }
+                        return;
                     }
-                    return;
                 }
-                downloadLocal();
+                downloadLocal(target);
                 if (target === "google") window.open(GOOGLE_IMPORT_URL, "_blank", "noopener,noreferrer");
             } catch (err) {
                 if (seq !== openSeq || !dialog.open) return;
@@ -590,12 +545,10 @@
         const openSiteUrl = HC.sitePlaceUrl(place.name, "");
         render(dialog, place.name, place.address,
             el("table", {}, ...rows),
-            controlsRow,
+            holidayField,
             tzField,
             el("div", { class: "actions" }, appleBtn, googleBtn, outlookBtn),
             el("div", { class: "sub-actions" },
-                subscribe ? el("button", { type: "button", onclick: () => run("copy") }, "Copy feed URL") : null,
-                el("button", { type: "button", onclick: () => { try { downloadLocal(); } catch (err) { note.className = "note error"; note.textContent = err.message; } } }, "Download .ics"),
                 el("a", { href: openSiteUrl, target: "_blank", rel: "noopener noreferrer" }, "Open in 9–5 ↗")),
             note);
     }

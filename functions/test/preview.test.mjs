@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import {
     allDayLabel, blocksForWeekday, timeWindow, gutterLabels, layoutDay,
-    placeNow, addDays, openStatus, guessTimeZone, SAMPLE_TEMPLATES,
+    placeNow, addDays, openStatus, guessTimeZone,
 } from "../../public/preview.mjs";
 
 const require = createRequire(import.meta.url);
@@ -46,14 +46,12 @@ test("all-day labels", () => {
     assert.equal(allDayLabel([{ start: 0, end: 1440 }], { compact: true }), "24h");
 });
 
-test("sample events split the column with overlapping open hours", () => {
+test("layoutDay positions open-hours blocks in percent of visible window", () => {
     const win = timeWindow(BEVERLY);
-    const { open, personal } = layoutDay({ blocks: blocksForWeekday(BEVERLY, 1), samples: SAMPLE_TEMPLATES[0], win });
+    const { open } = layoutDay({ blocks: blocksForWeekday(BEVERLY, 1), win });
     assert.equal(open.length, 1);
     assert.ok(Math.abs(open[0].topPct - 12.5) < 0.01); // 9:30 in an 8–20 window
     assert.ok(Math.abs(open[0].heightPct - 70.83) < 0.01);
-    assert.ok(open[0].collides);
-    assert.ok(personal.every((p) => p.collides));
 });
 
 test("place-local time (IANA DST + offset) and open status", () => {
@@ -74,7 +72,7 @@ test("place-local time (IANA DST + offset) and open status", () => {
     assert.deepEqual(openStatus(bar, 6, 60), { open: true, closes: 1560, carry: true });
     // layoutDay clamps bottomPct <= 100 for late-night slots (23:30–24:00)
     const lateWin = { startHour: 0, endHour: 24, step: 4 };
-    const lateLayout = layoutDay({ blocks: [{ start: 23 * 60 + 30, end: 1440 }], samples: [], win: lateWin });
+    const lateLayout = layoutDay({ blocks: [{ start: 23 * 60 + 30, end: 1440 }], win: lateWin });
     assert.ok(lateLayout.open[0].bottomPct <= 100);
     assert.equal(addDays(now.date, 2).key, "2026-12-02");
     // Extra modified holiday hours widen the visible window

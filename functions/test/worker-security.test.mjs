@@ -9,10 +9,15 @@ function stubCaches() {
   globalThis.caches = {
     default: {
       async match(req) {
-        return map.get(req.url)?.clone() || undefined;
+        const entry = map.get(req.url);
+        return entry ? new Response(entry.body, { status: entry.status, headers: new Headers(entry.headers) }) : undefined;
       },
       async put(req, res) {
-        map.set(req.url, res.clone());
+        map.set(req.url, {
+          body: await res.arrayBuffer(),
+          status: res.status,
+          headers: new Headers(res.headers),
+        });
       },
     },
   };
@@ -47,12 +52,54 @@ test("9-5 Worker blocks /hours/mapkit-token and /hours/social without Origin and
   assert.equal(noOrigSocial.status, 403);
 });
 
+const SAMPLE_D1_PLACE = {
+  placeId: "osm-node-123456",
+  name: "Bakery",
+  address: "10 Main St, Beverly, MA",
+  timeZone: "America/New_York",
+  days: [
+    [],
+    [{ start: 420, end: 900 }],
+    [{ start: 420, end: 900 }],
+    [],
+    [],
+    [],
+    [],
+  ],
+};
+
+function stubPlaceDb(place = SAMPLE_D1_PLACE) {
+  const row = {
+    place_id: place.placeId,
+    json: JSON.stringify(place),
+    source: "osm",
+    has_hours: 1,
+    updated_at: Math.floor(Date.now() / 1000),
+  };
+  return {
+    prepare(sql) {
+      return {
+        bind() {
+          return {
+            async first() {
+              return /FROM places WHERE place_id/i.test(sql) ? row : null;
+            },
+            async run() {
+              return { success: true };
+            },
+          };
+        },
+      };
+    },
+  };
+}
+
 test("9-5 Worker enforces API_LIMITER on JSON endpoints while keeping .ics feeds exempt", async () => {
   stubCaches();
   const blockingLimiter = {
     limit: async () => ({ success: false }),
   };
-  const env = { API_LIMITER: blockingLimiter };
+  const env = { API_LIMITER: blockingLimiter, HOURS_DB: stubPlaceDb() };
 
   const tokenRes = await worker.fetch(
     new Request("https://9-5.app/hours/mapkit-token", {
@@ -75,7 +122,7 @@ test("9-5 Worker enforces API_LIMITER on JSON endpoints while keeping .ics feeds
 
   // Calendar .ics feeds must NOT be blocked by API_LIMITER so calendar clients always sync cleanly
   const icsRes = await worker.fetch(
-    new Request("https://9-5.app/hours/custom.ics?name=Shop&h=Mo-Fr+09:00-17:00&tz=America/New_York", {
+    new Request("https://9-5.app/hours/osm-node-123456.ics", {
       headers: { "CF-Connecting-IP": "198.51.100.10" },
     }),
     env,
@@ -85,9 +132,10 @@ test("9-5 Worker enforces API_LIMITER on JSON endpoints while keeping .ics feeds
   assert.match(icsRes.headers.get("Content-Type") || "", /text\/calendar/);
 });
 
-test("9-5 Worker enforces SSRF allowlist on /hours/expand-link, multiline custom.ics, style=allday, weak ETag, and scheduled GC", async () => {
+test("9-5 Worker enforces SSRF allowlist, removes custom/bundle routes, serves weak ETag 304, and runs scheduled GC", async () => {
   stubCaches();
   const env = {
+    HOURS_DB: stubPlaceDb(),
     SOCIAL_LIMITER: { limit: async () => ({ success: false }) },
     HINT_LIMITER: { limit: async () => ({ success: false }) },
   };
@@ -120,6 +168,20 @@ test("9-5 Worker enforces SSRF allowlist on /hours/expand-link, multiline custom
   );
   assert.equal(socialRl.status, 429);
 
+  // Removed /hours/custom.ics and /hours/bundle.ics routes return 404
+  const customRes = await worker.fetch(
+    new Request("https://9-5.app/hours/custom.ics?name=Shop&h=Mo-Fr+09:00-17:00"),
+    env,
+    noopCtx
+  );
+  assert.equal(customRes.status, 404);
+  const bundleRes = await worker.fetch(
+    new Request("https://9-5.app/hours/bundle.ics?ids=osm-node-123456"),
+    env,
+    noopCtx
+  );
+  assert.equal(bundleRes.status, 404);
+
   // International Google Maps origin allowed in OPTIONS preflight
   const ukCors = await worker.fetch(
     new Request("https://9-5.app/hours/resolve?q=Test", {
@@ -132,20 +194,20 @@ test("9-5 Worker enforces SSRF allowlist on /hours/expand-link, multiline custom
   assert.equal(ukCors.status, 204);
   assert.equal(ukCors.headers.get("Access-Control-Allow-Origin"), "https://www.google.co.uk");
 
-  // Multiline /hours/custom.ics + style=allday + weak ETag 304 comparison
-  const mlUrl = "https://9-5.app/hours/custom.ics?name=Bakery&h=Monday%2C%207%20AM%20to%203%20PM%0ATuesday%2C%207%20AM%20to%203%20PM&tz=America/New_York&style=allday";
-  const mlRes = await worker.fetch(new Request(mlUrl), env, noopCtx);
-  assert.equal(mlRes.status, 200);
-  const etag = mlRes.headers.get("ETag");
+  // Edge-synthesized /hours/<id>.ics + weak ETag 304 comparison
+  const feedUrl = "https://9-5.app/hours/osm-node-123456.ics";
+  const feedRes = await worker.fetch(new Request(feedUrl), env, noopCtx);
+  assert.equal(feedRes.status, 200);
+  const etag = feedRes.headers.get("ETag");
   assert.ok(etag && etag.startsWith('W/"'));
-  const icsBody = (await mlRes.text()).replace(/\r\n /g, "");
-  assert.match(icsBody, /SUMMARY:Bakery · 7a–3p\r\n/);
+  const icsBody = (await feedRes.text()).replace(/\r\n /g, "");
+  assert.match(icsBody, /SUMMARY:Bakery \(Open\)\r\n/);
   assert.match(icsBody, /RRULE:FREQ=WEEKLY;BYDAY=MO,TU\r\n/);
 
   // Strong-quoted If-None-Match matches weak ETag per RFC 9110 §13.1.2
   const strongTag = etag.replace(/^W\//, "");
   const notMod = await worker.fetch(
-    new Request(mlUrl, { headers: { "If-None-Match": strongTag } }),
+    new Request(feedUrl, { headers: { "If-None-Match": strongTag } }),
     env,
     noopCtx
   );

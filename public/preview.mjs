@@ -4,22 +4,6 @@
 export const WEEKDAY_SHORT = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 export const WEEKDAY_LONG = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
 
-// Same sample schedule as sunblock.app.
-export const SAMPLE_TEMPLATES = [
-    [
-        { title: "Lunch", time: "12:00 PM", startHour: 12, startMin: 0, durationHours: 1, type: "lunch" },
-        { title: "Meeting", time: "2:30 PM", startHour: 14, startMin: 30, durationHours: 1, type: "meeting" },
-    ],
-    [
-        { title: "Lunch", time: "12:30 PM", startHour: 12, startMin: 30, durationHours: 1, type: "lunch" },
-        { title: "Dinner", time: "6:30 PM", startHour: 18, startMin: 30, durationHours: 1.5, type: "dinner" },
-    ],
-    [
-        { title: "Meeting", time: "10:00 AM", startHour: 10, startMin: 0, durationHours: 1, type: "meeting" },
-        { title: "Dinner", time: "7:00 PM", startHour: 19, startMin: 0, durationHours: 1.5, type: "dinner" },
-    ],
-];
-
 /** "9:30 AM", "6 PM". */
 export function longTime(min) {
     const m = ((min % 1440) + 1440) % 1440;
@@ -98,15 +82,8 @@ export function gutterLabels(win) {
     return labels;
 }
 
-function overlaps(aTop, aBottom, bTop, bBottom) {
-    return aTop < bBottom && bTop < aBottom;
-}
-
-/**
- * Position open-hours blocks and sample events for one day column, in percent
- * of the column height. Overlapping items split the column like Apple Calendar.
- */
-export function layoutDay({ blocks, samples, win }) {
+/** Position open-hours blocks for one day column, in percent of the column height. */
+export function layoutDay({ blocks, win }) {
     const spanMin = (win.endHour - win.startHour) * 60;
     const pct = (min) => Math.max(0, Math.min(100, ((min - win.startHour * 60) / spanMin) * 100));
 
@@ -116,19 +93,7 @@ export function layoutDay({ blocks, samples, win }) {
         const bottomPct = Math.min(100, Math.max(topPct + 4, pct(b.end)));
         return { ...b, topPct, heightPct: bottomPct - topPct, bottomPct };
     });
-    const personal = samples.map((s) => {
-        const startMin = s.startHour * 60 + s.startMin;
-        const topPct = Math.min(93, pct(startMin));
-        const heightPct = Math.max(7, ((s.durationHours * 60) / spanMin) * 100);
-        return { ...s, topPct, heightPct, bottomPct: topPct + heightPct };
-    });
-    for (const p of personal) {
-        p.collides = open.some((o) => overlaps(p.topPct, p.bottomPct, o.topPct, o.bottomPct));
-    }
-    for (const o of open) {
-        o.collides = personal.some((p) => overlaps(p.topPct, p.bottomPct, o.topPct, o.bottomPct));
-    }
-    return { open, personal };
+    return { open };
 }
 
 const placeNowFmtCache = new Map();
