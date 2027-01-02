@@ -382,7 +382,19 @@ function baseHeaders(contentType, cacheControl) {
         "X-Content-Type-Options": "nosniff",
         "X-Frame-Options": "DENY",
         "Referrer-Policy": "strict-origin-when-cross-origin",
+        "Permissions-Policy": "camera=(), microphone=(), geolocation=(self), payment=(), usb=()",
     });
+}
+
+async function enforceApiRateLimit(request, env, scope) {
+    if (!env?.API_LIMITER) return true;
+    const ip = (request.headers.get("CF-Connecting-IP") || "unknown").slice(0, 64);
+    try {
+        const { success } = await env.API_LIMITER.limit({ key: `${scope}:${ip}` });
+        return Boolean(success);
+    } catch {
+        return true;
+    }
 }
 
 function applyApiCors(request, headers, isPublicIcs, allowedSet = ALLOWED_ORIGINS) {
@@ -761,6 +773,10 @@ export default {
             if (!reqOrigin && secFetchSite !== "same-origin") {
                 return new Response(JSON.stringify({ error: "Origin required" }), { status: 403, headers: h });
             }
+            if (!(await enforceApiRateLimit(request, env, "mapkit"))) {
+                h.set("Retry-After", "60");
+                return new Response(JSON.stringify({ error: "Rate limit exceeded" }), { status: 429, headers: h });
+            }
             const tokenOrigin = reqOrigin && MAPKIT_TOKEN_ORIGINS.has(reqOrigin) ? reqOrigin : "https://9-5.app";
             const cacheKey = new Request(`https://cache.9-5.internal/${EDGE_CACHE_VER}/mapkit-token/${encodeURIComponent(tokenOrigin)}`, { method: "GET" });
 
@@ -858,6 +874,10 @@ export default {
             const secFetchSite = request.headers.get("Sec-Fetch-Site") || "";
             if (!reqOrigin && secFetchSite !== "same-origin") {
                 return new Response(JSON.stringify({ error: "Origin required" }), { status: 403, headers: h });
+            }
+            if (!(await enforceApiRateLimit(request, env, "social"))) {
+                h.set("Retry-After", "60");
+                return new Response(JSON.stringify({ error: "Rate limit exceeded" }), { status: 429, headers: h });
             }
 
             const rawPid = normText(url.searchParams.get("placeId"), 300, false);
@@ -1039,6 +1059,12 @@ export default {
             );
             if (!applyApiCors(request, checkHeaders, isIcs)) {
                 return new Response(JSON.stringify({ error: "Origin not allowed" }), { status: 403, headers: checkHeaders });
+            }
+            if (isPlaceOrResolve && !(await enforceApiRateLimit(request, env, "place"))) {
+                const rlH = new Headers(checkHeaders);
+                rlH.set("Cache-Control", "no-store");
+                rlH.set("Retry-After", "60");
+                return new Response(JSON.stringify({ error: "Rate limit exceeded" }), { status: 429, headers: rlH });
             }
 
             const isBundleIcs = path === "/hours/bundle.ics";

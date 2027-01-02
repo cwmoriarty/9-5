@@ -2,6 +2,7 @@
   "name": "nine-to-five",
   "main": "worker.js",
   "compatibility_date": "2026-03-01",
+  "workers_dev": false,
   "routes": [
     { "pattern": "9-5.app/*", "zone_name": "9-5.app" },
     { "pattern": "www.9-5.app/*", "zone_name": "9-5.app" }
@@ -24,9 +25,23 @@
       "id": "cbe8fe8f495b4462a71674d21cb4c48c"
     }
   ],
+  "ratelimits": [
+    {
+      "name": "API_LIMITER",
+      "namespace_id": "1001",
+      "simple": {
+        "limit": 60,
+        "period": 60
+      }
+    }
+  ],
   "observability": {
     "enabled": true,
-    "head_sampling_rate": 0.05,
+    "redact_query_string": true,
+    "logs": {
+      "enabled": true,
+      "head_sampling_rate": 0.05
+    },
     "traces": {
       "enabled": true,
       "head_sampling_rate": 0.05
