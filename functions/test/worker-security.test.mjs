@@ -84,3 +84,88 @@ test("9-5 Worker enforces API_LIMITER on JSON endpoints while keeping .ics feeds
   assert.equal(icsRes.status, 200);
   assert.match(icsRes.headers.get("Content-Type") || "", /text\/calendar/);
 });
+
+test("9-5 Worker enforces SSRF allowlist on /hours/expand-link, multiline custom.ics, style=allday, weak ETag, and scheduled GC", async () => {
+  stubCaches();
+  const env = {
+    SOCIAL_LIMITER: { limit: async () => ({ success: false }) },
+    HINT_LIMITER: { limit: async () => ({ success: false }) },
+  };
+
+  // Reject non-Maps URLs on /hours/expand-link (SSRF protection)
+  const ssrfRes = await worker.fetch(
+    new Request("https://9-5.app/hours/expand-link?url=https%3A%2F%2F169.254.169.254%2Flatest%2Fmeta-data", {
+      headers: { Origin: "https://9-5.app" },
+    }),
+    env,
+    noopCtx
+  );
+  assert.equal(ssrfRes.status, 400);
+
+  // Reject /hours/expand-link without Origin/Referer/Sec-Fetch-Site
+  const noOrigExpand = await worker.fetch(
+    new Request("https://9-5.app/hours/expand-link?url=https%3A%2F%2Fmaps.app.goo.gl%2Fabc"),
+    env,
+    noopCtx
+  );
+  assert.equal(noOrigExpand.status, 403);
+
+  // Enforce SOCIAL_LIMITER on /hours/social
+  const socialRl = await worker.fetch(
+    new Request("https://9-5.app/hours/social?placeId=osm-node-123", {
+      headers: { Origin: "https://9-5.app", "CF-Connecting-IP": "2001:db8:abcd:1::42" },
+    }),
+    env,
+    noopCtx
+  );
+  assert.equal(socialRl.status, 429);
+
+  // International Google Maps origin allowed in OPTIONS preflight
+  const ukCors = await worker.fetch(
+    new Request("https://9-5.app/hours/resolve?q=Test", {
+      method: "OPTIONS",
+      headers: { Origin: "https://www.google.co.uk" },
+    }),
+    env,
+    noopCtx
+  );
+  assert.equal(ukCors.status, 204);
+  assert.equal(ukCors.headers.get("Access-Control-Allow-Origin"), "https://www.google.co.uk");
+
+  // Multiline /hours/custom.ics + style=allday + weak ETag 304 comparison
+  const mlUrl = "https://9-5.app/hours/custom.ics?name=Bakery&h=Monday%2C%207%20AM%20to%203%20PM%0ATuesday%2C%207%20AM%20to%203%20PM&tz=America/New_York&style=allday";
+  const mlRes = await worker.fetch(new Request(mlUrl), env, noopCtx);
+  assert.equal(mlRes.status, 200);
+  const etag = mlRes.headers.get("ETag");
+  assert.ok(etag && etag.startsWith('W/"'));
+  const icsBody = (await mlRes.text()).replace(/\r\n /g, "");
+  assert.match(icsBody, /SUMMARY:Bakery · 7a–3p\r\n/);
+  assert.match(icsBody, /RRULE:FREQ=WEEKLY;BYDAY=MO,TU\r\n/);
+
+  // Strong-quoted If-None-Match matches weak ETag per RFC 9110 §13.1.2
+  const strongTag = etag.replace(/^W\//, "");
+  const notMod = await worker.fetch(
+    new Request(mlUrl, { headers: { "If-None-Match": strongTag } }),
+    env,
+    noopCtx
+  );
+  assert.equal(notMod.status, 304);
+
+  // Scheduled cron GC executes DELETE FROM query_cache WHERE expires_at < ?1
+  let ranSql = "";
+  const pending = [];
+  await worker.scheduled(
+    { scheduledTime: Date.now() },
+    {
+      HOURS_DB: {
+        prepare(sql) {
+          ranSql = sql;
+          return { bind() { return { async run() { return { success: true }; } }; } };
+        },
+      },
+    },
+    { waitUntil(p) { pending.push(p); } }
+  );
+  await Promise.all(pending);
+  assert.match(ranSql, /DELETE FROM query_cache WHERE expires_at < \?1/);
+});

@@ -1,12 +1,12 @@
 {
   "name": "9–5 — Opening Hours Calendar",
   "short_name": "9–5",
-  "description": "Add opening hours for any place to Apple Calendar or Google Calendar without blocking your schedule.",
+  "description": "Opening hours on your calendar without blocking your time. Works with Apple Calendar, Google Calendar, and Outlook.",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
   "background_color": "#f5f0e6",
-  "theme_color": "#2d6a4f",
+  "theme_color": "#f5f0e6",
   "icons": [
     {
       "src": "./icon-192.png",

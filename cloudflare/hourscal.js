@@ -21,10 +21,19 @@
 
     const DAY_NAMES = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
     const BYDAY = ["SU", "MO", "TU", "WE", "TH", "FR", "SA"];
-    const DAY_LOOKUP = Object.fromEntries(DAY_NAMES.map((d, i) => [d.toLowerCase(), i]));
-    const DAY_PREFIX_RE = /^\s*(sunday|monday|tuesday|wednesday|thursday|friday|saturday)\b\s*(?:\([^)]*\))?\s*[,:]?\s*([\s\S]*)$/i;
+    const DAY_LOOKUP = {
+        sunday: 0, sun: 0,
+        monday: 1, mon: 1,
+        tuesday: 2, tue: 2, tues: 2,
+        wednesday: 3, wed: 3,
+        thursday: 4, thu: 4, thur: 4, thurs: 4,
+        friday: 5, fri: 5,
+        saturday: 6, sat: 6,
+    };
+    const DAY_PREFIX_RE = /^\s*(sunday|sun|monday|mon|tuesday|tues|tue|wednesday|wed|thursday|thurs|thur|thu|friday|fri|saturday|sat)\b\.?\s*(?:\([^)]*\))?\s*[,:]?\s*([\s\S]*)$/i;
     const TIME = String.raw`(?:noon|midnight|\d{1,2}(?:[:.]\d{2})?(?:\s*[ap]\.?\s*m\.?)?)`;
     const RANGE_RE = new RegExp(`(${TIME})\\s*(?:–|-|to|until)\\s*(${TIME})`, "gi");
+    const CLOSED_BREAK_RE = new RegExp(`\\b(?:closed|break)\\s+(?:for\\s+\\w+\\s+)?${TIME}\\s*(?:–|-|to|until)\\s*${TIME}`, "gi");
 
     /** Normalize Unicode (NFC) and the odd whitespace/dash characters Google Maps uses, stripping control chars. */
     function clean(s) {
@@ -88,12 +97,12 @@
     const OSM_DAY_MAP = { su: 0, mo: 1, tu: 2, we: 3, th: 4, fr: 5, sa: 6 };
     const OSM_DAY_TOKEN = "(?:mo|tu|we|th|fr|sa|su)";
     const OSM_DAY_SPEC_RE = new RegExp(
-        `^(${OSM_DAY_TOKEN}(?:\\s*-\\s*${OSM_DAY_TOKEN})?(?:\\s*,\\s*${OSM_DAY_TOKEN}(?:\\s*-\\s*${OSM_DAY_TOKEN})?)*)\\s+(.+)$`,
+        `^(${OSM_DAY_TOKEN}(?:\\s*-\\s*${OSM_DAY_TOKEN})?(?:\\s*,\\s*${OSM_DAY_TOKEN}(?:\\s*-\\s*${OSM_DAY_TOKEN})?)*)\\s*:?\\s+(.+)$`,
         "i",
     );
     const OSM_RANGE_RE = /^(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})$/;
     const OSM_COMPLEX_RE = /\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec|sunrise|sunset|dawn|dusk|week|easter|sh)\b/i;
-    const OSM_COMMA_CLAUSE_RE = /(?<=(?:\d{1,2}:\d{2}|off|closed|open|24\/7))\s*,\s*(?=(?:(?:mo|tu|we|th|fr|sa|su|ph)\b[\s,-]*)+(?:off\b|closed\b|open\b|24\/7\b|\d{1,2}:\d{2}))/i;
+    const OSM_COMMA_CLAUSE_RE = /(?<=(?:\d{1,2}:\d{2}|off|closed|open|24\/7))\s*,\s*(?=(?:(?:mo|tu|we|th|fr|sa|su|ph)\b[\s,:-]*)+(?:off\b|closed\b|open\b|24\/7\b|\d{1,2}:\d{2}))/i;
 
     function expandOsmDaySpec(spec) {
         const out = new Set();
@@ -118,9 +127,10 @@
     }
 
     function parseOsmTimeRanges(str) {
-        const t = str.trim().toLowerCase();
+        const t = str.trim().toLowerCase().replace(/\s+open$/i, "").trim();
         if (t === "off" || t === "closed") return [];
-        if (t === "open" || t === "24/7" || t === "00:00-24:00") return [{ start: 0, end: 1440 }];
+        if (t === "open") return null; // OSM bare "open" means unspecified open hours — never fabricate 24h
+        if (t === "24/7" || t === "00:00-24:00") return [{ start: 0, end: 1440 }];
         const ranges = [];
         for (const seg of t.split(",")) {
             const m = OSM_RANGE_RE.exec(seg.trim());
@@ -129,27 +139,31 @@
             const sm = Number(m[2]);
             const eh = Number(m[3]);
             const em = Number(m[4]);
-            if (sh > 23 || sm > 59 || eh > 29 || em > 59) return null;
+            if (sh > 23 || sm > 59 || eh > 36 || em > 59) return null;
             const start = sh * 60 + sm;
             let end = eh * 60 + em;
             if (end <= start) end += 1440;
+            if (end - start > 1440) return null;
             ranges.push({ start, end });
         }
         return ranges.length ? ranges : null;
     }
 
+    function mergeRangeLists(existing, incoming, additive) {
+        if (!additive || !Array.isArray(existing) || incoming.length === 0) {
+            return incoming.map((r) => ({ ...r }));
+        }
+        const merged = [...existing];
+        for (const r of incoming) {
+            if (!merged.some((x) => x.start === r.start && x.end === r.end)) merged.push({ ...r });
+        }
+        merged.sort((a, b) => a.start - b.start);
+        return merged;
+    }
+
     function applyOsmRanges(days, targetDays, ranges, additive) {
         for (const d of targetDays) {
-            if (!additive || !Array.isArray(days[d]) || ranges.length === 0) {
-                days[d] = ranges.map((r) => ({ ...r }));
-            } else {
-                const merged = [...days[d]];
-                for (const r of ranges) {
-                    if (!merged.some((x) => x.start === r.start && x.end === r.end)) merged.push({ ...r });
-                }
-                merged.sort((a, b) => a.start - b.start);
-                days[d] = merged;
-            }
+            days[d] = mergeRangeLists(days[d], ranges, additive);
         }
     }
 
@@ -176,24 +190,29 @@
                 const clause = subClauses[subIdx].trim();
                 if (!clause) continue;
                 const additive = subIdx > 0;
-                const phOnly = /^ph\s+(.+)$/i.exec(clause);
+                const phOnly = /^ph\s*:?\s+(.+)$/i.exec(clause);
                 if (phOnly) {
                     const phRanges = parseOsmTimeRanges(phOnly[1]);
                     if (phRanges === null) return null;
-                    publicHoliday = phRanges.map((r) => ({ ...r }));
+                    publicHoliday = mergeRangeLists(publicHoliday, phRanges, additive);
                     continue;
                 }
                 if (/^ph$/i.test(clause)) continue;
 
                 const hasPh = /\bph\b/i.test(clause);
-                const withoutPh = clause.replace(/\bph\s*,\s*/gi, "").replace(/\s*,\s*ph\b/gi, "").trim();
+                const withoutPh = clause
+                    .replace(/\bph\s*,\s*/gi, "")
+                    .replace(/\s*,\s*ph\b/gi, "")
+                    .replace(/(?<=\b(?:mo|tu|we|th|fr|sa|su))\s+ph\b/gi, "")
+                    .replace(/\bph\s+(?=(?:mo|tu|we|th|fr|sa|su)\b)/gi, "")
+                    .trim();
                 const dayMatch = OSM_DAY_SPEC_RE.exec(withoutPh);
                 if (dayMatch) {
                     const targetDays = expandOsmDaySpec(dayMatch[1]);
                     const ranges = parseOsmTimeRanges(dayMatch[2]);
                     if (!targetDays || ranges === null) return null;
                     applyOsmRanges(days, targetDays, ranges, additive);
-                    if (hasPh) publicHoliday = ranges.map((r) => ({ ...r }));
+                    if (hasPh) publicHoliday = mergeRangeLists(publicHoliday, ranges, additive);
                     parsedAny = true;
                     continue;
                 }
@@ -228,14 +247,16 @@
 
     function parseTime(token) {
         const t = token.toLowerCase().replace(/\s+/g, "");
-        if (t === "noon") return { h: 12, mi: 0, mer: "pm" };
-        if (t === "midnight") return { h: 12, mi: 0, mer: "am" };
+        if (t === "noon") return { h: 12, mi: 0, mer: "pm", hasColon: true };
+        if (t === "midnight") return { h: 12, mi: 0, mer: "am", hasColon: true };
         const m = /^(\d{1,2})(?:[:.](\d{2}))?(?:([ap])\.?m\.?)?$/.exec(t);
         if (!m) return null;
         const h = Number(m[1]);
         const mi = Number(m[2] || 0);
-        if (h > 24 || mi > 59) return null;
-        return { h, mi, mer: m[3] ? (m[3] === "a" ? "am" : "pm") : null };
+        const mer = m[3] ? (m[3] === "a" ? "am" : "pm") : null;
+        if (h > 24 || mi > 59 || (h === 24 && mi > 0)) return null;
+        if (mer && (h === 0 || h > 12)) return null;
+        return { h, mi, mer, hasColon: m[2] !== undefined };
     }
 
     function toMinutes(t, mer) {
@@ -244,13 +265,19 @@
         return h * 60 + t.mi;
     }
 
-    /** Resolve "5–9 PM", "11–2 PM", "6–2 AM", "5 PM–12", "6 PM–2", "9:30 AM–6 PM", "18:00–02:00" into minutes. */
+    /** Resolve "5–9 PM", "11–2 PM", "6–2 AM", "5 PM–12", "6 PM–2", "9:30 AM–6 PM", "18:00–02:00", "9–5" into minutes. */
     function resolveRange(a, b) {
         let start;
         let end;
         if (!a.mer && !b.mer) {
-            start = toMinutes(a, null); // 24-hour clock
-            end = toMinutes(b, null);
+            if (!a.hasColon && !b.hasColon && a.h >= 6 && a.h <= 11 && b.h >= 1 && b.h < a.h) {
+                // Informal daytime shorthand like "9–5" means 9 AM–5 PM rather than 9 AM–5 AM next day.
+                start = a.h * 60 + a.mi;
+                end = (b.h + 12) * 60 + b.mi;
+            } else {
+                start = toMinutes(a, null); // 24-hour clock
+                end = toMinutes(b, null);
+            }
         } else {
             let startMer = a.mer;
             let endMer = b.mer;
@@ -262,7 +289,7 @@
             if (!endMer) {
                 endMer = startMer;
                 if (startMer === "am" && toMinutes(b, "am") <= toMinutes(a, "am")) endMer = "pm";
-                else if (startMer === "pm" && (b.h === 12 || toMinutes(b, "pm") <= toMinutes(a, "pm"))) endMer = "am";
+                else if (startMer === "pm" && ((b.h === 12 && (a.h !== 12 || b.mi <= a.mi)) || toMinutes(b, "pm") <= toMinutes(a, "pm"))) endMer = "am";
             }
             start = toMinutes(a, startMer);
             end = toMinutes(b, endMer);
@@ -277,8 +304,8 @@
      */
     function parseDayHours(text) {
         const raw = clean(text);
-        // Strip parenthetical annotations (e.g. "(24 hours notice)" or "(Closed for lunch 12–1 PM)") before parsing.
-        const t = clean(raw.replace(/\([^)]*\)/g, " "));
+        // Strip parenthetical annotations and inline break clauses (e.g. "closed 12–1 PM") before parsing open ranges.
+        const t = clean(raw.replace(/\([^)]*\)/g, " ").replace(CLOSED_BREAK_RE, " "));
         if (/open 24 hours|24\/7/i.test(t) || /^\s*24 hours\s*$/i.test(t)) return [{ start: 0, end: 1440 }];
         const ranges = [];
         for (const m of t.matchAll(RANGE_RE)) {
@@ -286,7 +313,10 @@
             const b = parseTime(m[2]);
             if (a && b) ranges.push(resolveRange(a, b));
         }
-        if (ranges.length) return ranges;
+        if (ranges.length) {
+            ranges.sort((x, y) => x.start - y.start);
+            return ranges;
+        }
         if (/\b24 hours\b/i.test(t)) return [{ start: 0, end: 1440 }];
         if (/\bclosed\b/i.test(t)) return [];
         return null;
@@ -294,14 +324,15 @@
 
     /**
      * Parse a week of hours. Accepts either
-     *  - a Google Maps aria-label: "Sunday, Closed; Monday, 9:30 AM to 6 PM; ..."
+     *  - a Google Maps aria-label or multiline text: "Sunday, Closed\nMonday, 9:30 AM to 6 PM\n..."
      *  - rows: [["Monday", "9:30 AM–6 PM"], ...]
      * Returns { days: Array(7), found: number of days recognized }.
      */
     function parseWeek(input) {
+        // Split raw string on ; or newlines BEFORE clean() (which collapses control chars including \n into spaces).
         const rows = typeof input === "string"
-            ? clean(input).split(/[;\n]/).map((seg) => {
-                const m = DAY_PREFIX_RE.exec(seg);
+            ? input.split(/[;\r\n]+/).map((seg) => {
+                const m = DAY_PREFIX_RE.exec(clean(seg));
                 return m ? [m[1], m[2]] : null;
             }).filter(Boolean)
             : (input || []).map(([d, h]) => {
@@ -312,11 +343,15 @@
         let found = 0;
         for (const [dayName, hoursText] of rows) {
             const idx = DAY_LOOKUP[dayName.toLowerCase()];
-            if (days[idx] !== undefined) continue;
+            if (idx === undefined) continue;
             const ranges = parseDayHours(hoursText);
             if (ranges === null) continue;
-            days[idx] = ranges;
-            found += 1;
+            if (days[idx] === undefined) {
+                days[idx] = ranges;
+                found += 1;
+            } else if (ranges.length > 0) {
+                days[idx] = mergeRangeLists(days[idx], ranges, true);
+            }
         }
         return { days, found };
     }
@@ -335,37 +370,39 @@
         for (const p of periods) {
             if (!p || !p.open) continue;
             const day = Number(p.open.day);
-            const start = Number(p.open.hour || 0) * 60 + Number(p.open.minute || 0);
+            const openH = Number(p.open.hour || 0);
+            const openM = Number(p.open.minute || 0);
+            if (!Number.isInteger(day) || day < 0 || day >= 7 || !Number.isFinite(openH) || !Number.isFinite(openM)) continue;
+            const start = openH * 60 + openM;
             let end;
             if (p.close) {
-                const delta = (Number(p.close.day) - day + 7) % 7;
-                end = delta * 1440 + Number(p.close.hour || 0) * 60 + Number(p.close.minute || 0);
+                const closeDay = Number(p.close.day);
+                const closeH = Number(p.close.hour || 0);
+                const closeM = Number(p.close.minute || 0);
+                if (!Number.isInteger(closeDay) || closeDay < 0 || closeDay >= 7 || !Number.isFinite(closeH) || !Number.isFinite(closeM)) continue;
+                const delta = (closeDay - day + 7) % 7;
+                end = delta * 1440 + closeH * 60 + closeM;
                 if (end <= start) end += 7 * 1440;
             } else {
                 end = start + 1440;
             }
-            if (day < 0 || day >= 7) continue;
             if (end - start >= 7 * 1440) {
                 return Array.from({ length: 7 }, () => [{ start: 0, end: 1440 }]);
             }
-            if (end <= 2880) {
+            if (end - start <= 1440 && !(start === 0 && end > 1440)) {
                 days[day].push({ start, end });
             } else {
-                // Split multi-day continuous runs (e.g. Fri 8 AM -> Sun 10 PM) across days so intermediate days show open.
+                // Split multi-day continuous runs (e.g. Fri 8 AM -> Sat 10 PM) across days so intermediate days show open.
                 let curDay = day;
                 let curStart = start;
                 let remEnd = end;
-                while (remEnd > 2880) {
+                while (remEnd - curStart > 1440 || (curStart === 0 && remEnd > 1440)) {
                     days[curDay].push({ start: curStart, end: 1440 });
                     curDay = (curDay + 1) % 7;
                     curStart = 0;
                     remEnd -= 1440;
                 }
-                if (remEnd > 1440 && curStart === 0) {
-                    days[curDay].push({ start: 0, end: 1440 });
-                    curDay = (curDay + 1) % 7;
-                    days[curDay].push({ start: 0, end: remEnd - 1440 });
-                } else if (remEnd > curStart) {
+                if (remEnd > curStart) {
                     days[curDay].push({ start: curStart, end: remEnd });
                 }
             }
@@ -483,47 +520,55 @@
     /** Clean and validate a phone number string (7–15 ASCII digits, safe punctuation only). */
     function sanitizePhone(value) {
         if (!value || typeof value !== "string") return "";
-        let s = value.replace(/^tel:\s*/i, "");
+        let s = value.trim().replace(/^tel:\s*/i, "");
         try { s = decodeURIComponent(s); } catch { /* keep raw */ }
+        // Take only the first number in OSM multi-value strings (e.g. "+1 ...; +1 ...") and drop RFC 3966 ;ext=...
+        const semi = s.indexOf(";");
+        if (semi !== -1) s = s.slice(0, semi);
         s = s
-            .replace(/[\x00-\x1f\x7f]/g, " ")
+            .normalize("NFKC")
+            .replace(/[\x00-\x1f\x7f\u200b-\u200f\u202a-\u202e\ufeff]/g, " ")
             .replace(/[\u00a0\u2007\u2009\u202f]/g, " ")
             .replace(/[\u2010-\u2015\u2212]/g, "-")
+            .replace(/\s*(?:ext\.?|extension|x)\s*\d{1,6}\s*$/i, "")
             .replace(/\s+/g, " ")
             .trim();
-        if (!s || s.length > 32 || !/^[+\d().\s-]+$/.test(s)) return "";
+        if (!s || s.length > 32 || !/^\+?[\d().\s/-]+$/.test(s)) return "";
         const digits = s.replace(/\D/g, "");
         if (digits.length < 7 || digits.length > 15) return "";
         return s;
     }
 
-    /** Build a strict RFC 3966 tel: href (only optional leading + and 7–15 digits), or "". */
+    /** Build a strict RFC 3966 tel: href (optional leading +, UK/EU (0) trunk stripped, 7–15 digits), or "". */
     function sanitizeTelHref(value) {
         const cleaned = sanitizePhone(value);
         if (!cleaned) return "";
-        const hasPlus = cleaned.startsWith("+");
-        const digits = cleaned.replace(/\D/g, "");
+        const dial = cleaned.replace(/^\+(\d{1,3})[\s.-]*\(0\)/, "+$1");
+        const hasPlus = dial.startsWith("+");
+        const digits = dial.replace(/\D/g, "");
+        if (digits.length < 7 || digits.length > 15) return "";
         return `tel:${hasPlus ? "+" : ""}${digits}`;
     }
 
-    /** Format bare E.164/digit North American numbers cleanly while preserving already-formatted international strings. */
+    /** Format bare NANPA E.164/10-digit numbers cleanly while preserving international numbers. */
     function formatPhoneDisplay(value) {
         const cleaned = sanitizePhone(value);
         if (!cleaned) return "";
         const digits = cleaned.replace(/\D/g, "");
-        if (/^\+1\d{10}$/.test(cleaned)) {
+        if (/^\+1[2-9]\d{2}[2-9]\d{6}$/.test(cleaned)) {
             return `+1 (${digits.slice(1, 4)}) ${digits.slice(4, 7)}-${digits.slice(7)}`;
         }
-        if (/^\d{10}$/.test(cleaned)) {
+        if (/^[2-9]\d{2}[2-9]\d{6}$/.test(cleaned)) {
             return `(${digits.slice(0, 3)}) ${digits.slice(3, 6)}-${digits.slice(6)}`;
         }
         return cleaned;
     }
 
     const SOCIAL_TEMPLATE_HANDLES = new Set([
-        "instagram", "facebook", "meta", "wix", "squarespace", "shopify", "wordpress",
-        "godaddy", "weebly", "toasttab", "bentobox", "clover", "clovercommerce",
+        "instagram", "facebook", "meta", "wix", "wixsite", "squarespace", "shopify", "wordpress",
+        "godaddy", "weebly", "toasttab", "toast", "bentobox", "clover", "clovercommerce",
         "squareup", "square", "webflow", "framer", "mailchimp", "constantcontact",
+        "popmenu", "spoton", "chownow", "opentable", "resy", "oelo", "slice",
         "linktree", "example", "username", "yourusername", "yourhandle", "yourpage",
         "handle", "instagramhandle", "facebookpage", "shopifyplus", "wixstudio",
     ]);
@@ -551,8 +596,27 @@
         "profile.php", "people", "p", "pg", "about", "careers", "developers",
     ]);
 
-    const IG_HANDLE_RE = /^[A-Za-z0-9](?:[A-Za-z0-9._]{0,28}[A-Za-z0-9])?$/;
-    const FB_HANDLE_RE = /^[A-Za-z0-9._-]{3,80}$/;
+    const IG_HANDLE_RE = /^[A-Za-z0-9_](?:[A-Za-z0-9._]{0,28}[A-Za-z0-9_])?$/;
+    const FB_HANDLE_RE = /^[A-Za-z0-9](?:[A-Za-z0-9._-]{1,78}[A-Za-z0-9])?$/;
+
+    function decodeBasicHtmlEntities(s) {
+        return String(s || "")
+            .replace(/&amp;/gi, "&")
+            .replace(/&#(?:47|x2f);/gi, "/")
+            .replace(/&#(?:58|x3a);/gi, ":")
+            .replace(/&#(?:43|x2b);/gi, "+")
+            .replace(/&#(?:39|x27);|&apos;/gi, "'")
+            .replace(/&quot;/gi, "\"");
+    }
+
+    function cleanSocialInput(raw) {
+        let s = decodeBasicHtmlEntities(raw)
+            .trim()
+            .replace(/[\x00-\x1f\x7f]/g, "")
+            .replace(/[.,;:!?)]+$/, "");
+        if (s.startsWith("//")) s = `https:${s}`;
+        return s;
+    }
 
     function isInstagramHost(host) {
         return host === "instagram.com" || host === "www.instagram.com" || host === "m.instagram.com" || host === "instagr.am" || host === "www.instagr.am";
@@ -567,7 +631,7 @@
     /** Normalize an Instagram profile URL (or @handle when allowBareHandle is true) to https://www.instagram.com/<handle>/. */
     function normalizeInstagramUrl(raw, { allowBareHandle = false } = {}) {
         if (!raw || typeof raw !== "string") return "";
-        let s = raw.trim().replace(/[\x00-\x1f\x7f]/g, "");
+        let s = cleanSocialInput(raw);
         if (!s || s.length > 300) return "";
         if (allowBareHandle && !/^https?:\/\//i.test(s) && !/(?:instagram\.com|instagr\.am)\//i.test(s)) {
             const handle = s.replace(/^@+/, "").replace(/\/+$/, "");
@@ -596,14 +660,14 @@
     }
 
     /** Normalize a Facebook Page/profile URL (or handle when allowBareHandle is true) to https://www.facebook.com/... */
-    function normalizeFacebookUrl(raw, { allowBareHandle = false } = {}) {
+    function normalizeFacebookUrl(raw, { allowBareHandle = false, _depth = 0 } = {}) {
         if (!raw || typeof raw !== "string") return "";
-        let s = raw.trim().replace(/[\x00-\x1f\x7f]/g, "");
-        if (!s || s.length > 350) return "";
+        let s = cleanSocialInput(raw);
+        if (!s || s.length > 400) return "";
         if (allowBareHandle && !/^https?:\/\//i.test(s) && !/(?:facebook\.com|fb\.com|fb\.me)\//i.test(s)) {
             const handle = s.replace(/^@+/, "").replace(/\/+$/, "");
             const low = handle.toLowerCase();
-            if (!FB_HANDLE_RE.test(handle) || FB_NON_PROFILE_SEGMENTS.has(low) || SOCIAL_TEMPLATE_HANDLES.has(low)) {
+            if (!FB_HANDLE_RE.test(handle) || /(?:\.\.|--)/.test(handle) || FB_NON_PROFILE_SEGMENTS.has(low) || SOCIAL_TEMPLATE_HANDLES.has(low)) {
                 return "";
             }
             return `https://www.facebook.com/${handle}/`;
@@ -619,6 +683,10 @@
         const segs = u.pathname.split("/").filter(Boolean);
         if (!segs.length) return "";
         const first = segs[0].toLowerCase();
+        if (first === "plugins" && _depth === 0 && (segs[1] || "").toLowerCase() === "page.php") {
+            const inner = (u.searchParams.get("href") || "").trim();
+            return inner ? normalizeFacebookUrl(inner, { allowBareHandle: false, _depth: 1 }) : "";
+        }
         if (first === "profile.php") {
             const id = (u.searchParams.get("id") || "").trim();
             return /^\d{5,22}$/.test(id) ? `https://www.facebook.com/profile.php?id=${id}` : "";
@@ -628,27 +696,34 @@
             if (SOCIAL_TEMPLATE_HANDLES.has(lowSlug)) return "";
             return `https://www.facebook.com/p/${segs[1]}/`;
         }
-        if (first === "pages" && segs.length >= 3) {
-            if (segs[1].toLowerCase() === "category" && segs.length >= 4 && /^[A-Za-z0-9._%-]{2,120}$/.test(segs[3])) {
+        if (first === "pages") {
+            if (segs.length >= 4 && segs[1].toLowerCase() === "category"
+                && /^[A-Za-z0-9._%-]{2,80}$/.test(segs[2])
+                && /^[A-Za-z0-9._%-]{2,120}$/.test(segs[3])) {
                 return `https://www.facebook.com/pages/category/${segs[2]}/${segs[3]}/`;
             }
-            if (/^[A-Za-z0-9._%-]{2,120}$/.test(segs[1]) && /^\d{5,22}$/.test(segs[2])) {
+            if (segs.length >= 3 && /^[A-Za-z0-9._%-]{2,120}$/.test(segs[1]) && /^\d{5,22}$/.test(segs[2])) {
                 return `https://www.facebook.com/pages/${segs[1]}/${segs[2]}/`;
+            }
+            if (segs.length === 2 && /^[A-Za-z0-9._%-]{2,100}-\d{5,22}$/.test(segs[1])) {
+                return `https://www.facebook.com/pages/${segs[1]}/`;
             }
             return "";
         }
-        if (first === "people" && segs.length >= 3 && /^[A-Za-z0-9._%-]{2,120}$/.test(segs[1]) && /^\d{5,22}$/.test(segs[2])) {
+        if (first === "people" && segs.length >= 3
+            && /^[A-Za-z0-9._%-]{2,120}$/.test(segs[1])
+            && /^(?:\d{5,22}|pfbid[A-Za-z0-9]{10,80})$/.test(segs[2])) {
             return `https://www.facebook.com/people/${segs[1]}/${segs[2]}/`;
         }
         if (first === "pg" && segs[1]) {
             const h = segs[1];
             const low = h.toLowerCase();
-            if (!FB_HANDLE_RE.test(h) || FB_NON_PROFILE_SEGMENTS.has(low) || SOCIAL_TEMPLATE_HANDLES.has(low)) return "";
+            if (!FB_HANDLE_RE.test(h) || /(?:\.\.|--)/.test(h) || FB_NON_PROFILE_SEGMENTS.has(low) || SOCIAL_TEMPLATE_HANDLES.has(low)) return "";
             return `https://www.facebook.com/${h}/`;
         }
         if (/^v\d+(?:\.\d+)?$/i.test(first) || /\.(?:php|js|css|png|jpg|jpeg|svg|ico|xml|html)$/i.test(first)) return "";
         if (FB_NON_PROFILE_SEGMENTS.has(first) || SOCIAL_TEMPLATE_HANDLES.has(first)) return "";
-        if (!FB_HANDLE_RE.test(segs[0])) return "";
+        if (!FB_HANDLE_RE.test(segs[0]) || /(?:\.\.|--)/.test(segs[0])) return "";
         return `https://www.facebook.com/${segs[0]}/`;
     }
 
@@ -725,6 +800,15 @@
         return best;
     }
 
+    const LD_PRIMARY_TYPE_RE = /(?:LocalBusiness|Organization|Restaurant|CafeOrCoffeeShop|FoodEstablishment|Bakery|BarOrPub|Store|Place|Brewery|Winery|LodgingBusiness|HealthAndBeautyBusiness|CivicStructure|Library|Museum|MovieTheater|PerformingArtsTheater)/i;
+
+    function isPrimaryLdNode(node) {
+        const t = node["@type"];
+        if (typeof t === "string") return LD_PRIMARY_TYPE_RE.test(t);
+        if (Array.isArray(t)) return t.some((x) => typeof x === "string" && LD_PRIMARY_TYPE_RE.test(x));
+        return false;
+    }
+
     function collectJsonLdSignals(node, out, depth = 0) {
         if (!node || depth > 6) return;
         if (Array.isArray(node)) {
@@ -732,26 +816,57 @@
             return;
         }
         if (typeof node !== "object") return;
+        const primary = isPrimaryLdNode(node);
+        const target = primary ? out.primarySameAs : out.secondarySameAs;
         const sameAs = node.sameAs;
-        if (typeof sameAs === "string") out.sameAs.push(sameAs);
+        if (typeof sameAs === "string") target.push(sameAs);
         else if (Array.isArray(sameAs)) {
-            for (const s of sameAs.slice(0, 20)) if (typeof s === "string") out.sameAs.push(s);
+            for (const s of sameAs.slice(0, 20)) if (typeof s === "string") target.push(s);
         }
         const tel = node.telephone;
-        if (!out.phone) {
-            const rawTel = typeof tel === "string" ? tel : (Array.isArray(tel) && typeof tel[0] === "string" ? tel[0] : "");
-            const cleanTel = formatPhoneDisplay(rawTel);
-            if (cleanTel) out.phone = cleanTel;
+        const rawTel = typeof tel === "string" ? tel : (Array.isArray(tel) && typeof tel[0] === "string" ? tel[0] : "");
+        const cleanTel = formatPhoneDisplay(rawTel);
+        if (cleanTel) {
+            if (primary && !out.primaryPhone) out.primaryPhone = cleanTel;
+            else if (!out.secondaryPhone) out.secondaryPhone = cleanTel;
         }
         if (node["@graph"]) collectJsonLdSignals(node["@graph"], out, depth + 1);
+        if (node.mainEntity) collectJsonLdSignals(node.mainEntity, out, depth + 1);
+        if (node.about) collectJsonLdSignals(node.about, out, depth + 1);
+        if (node.location) collectJsonLdSignals(node.location, out, depth + 1);
+        if (node.subOrganization) collectJsonLdSignals(node.subOrganization, out, depth + 1);
         if (node.publisher) collectJsonLdSignals(node.publisher, out, depth + 1);
         if (node.department) collectJsonLdSignals(node.department, out, depth + 1);
         if (node.contactPoint) collectJsonLdSignals(node.contactPoint, out, depth + 1);
     }
 
+    function scanLinksChunk(chunk, out, limit = 1500) {
+        const hrefRe = /<(?:a|link|div|span)\b[^>]{0,1000}\b(?:data-)?href\s*=\s*(?:"([^"<>]{4,400})"|'([^'<>]{4,400})'|([^\s"'<>]{4,400}))/gi;
+        let hm;
+        let count = 0;
+        while ((hm = hrefRe.exec(chunk)) !== null && count < limit) {
+            count += 1;
+            const rawHref = decodeBasicHtmlEntities(hm[1] || hm[2] || hm[3] || "").trim();
+            if (!rawHref) continue;
+            if (!out.phone && /^tel:/i.test(rawHref)) {
+                const p = formatPhoneDisplay(rawHref);
+                if (p) out.phone = p;
+                continue;
+            }
+            const low = rawHref.toLowerCase();
+            if (low.includes("instagram.com") || low.includes("instagr.am")) {
+                const ig = normalizeInstagramUrl(rawHref);
+                if (ig) out.ig.push(ig);
+            } else if (low.includes("facebook.com") || low.includes("fb.com") || low.includes("fb.me")) {
+                const fb = normalizeFacebookUrl(rawHref);
+                if (fb) out.fb.push(fb);
+            }
+        }
+    }
+
     /**
      * Extract official Instagram, Facebook, and fallback phone from bounded HTML (<= 768 KiB).
-     * Priority: (1) Schema.org JSON-LD sameAs/telephone, (2) <a>/<link> hrefs, (3) raw/escaped script URLs.
+     * Priority: (1) Schema.org JSON-LD (LocalBusiness/Org first), (2) og:see_also & <footer>/<a> hrefs, (3) inline JSON.
      */
     function extractSocialFromHtml(rawHtml, placeName = "") {
         const html = String(rawHtml || "").slice(0, 786432);
@@ -765,8 +880,8 @@
             .split(/\s+/)
             .filter((t) => t.length >= 3 && t !== "the" && t !== "and" && t !== "cafe" && t !== "coffee" && t !== "shop" && t !== "store");
 
-        const ldSignals = { sameAs: [], phone: "" };
-        const ldRe = /<script\b[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]{1,65536}?)<\/script>/gi;
+        const ldSignals = { primarySameAs: [], secondarySameAs: [], primaryPhone: "", secondaryPhone: "" };
+        const ldRe = /<script\b[^>]*type\s*=\s*["']application\/ld\+json(?:\s*;[^"']*)?["'][^>]*>([\s\S]{1,65536}?)<\/script>/gi;
         let ldMatch;
         let ldCount = 0;
         while ((ldMatch = ldRe.exec(html)) !== null && ldCount < 16) {
@@ -777,43 +892,54 @@
             } catch { /* ignore malformed JSON-LD */ }
         }
 
-        const ldIg = [];
-        const ldFb = [];
-        for (const u of ldSignals.sameAs) {
+        const ldPrimaryIg = [];
+        const ldPrimaryFb = [];
+        const ldSecondaryIg = [];
+        const ldSecondaryFb = [];
+        for (const u of ldSignals.primarySameAs) {
             const ig = normalizeInstagramUrl(u);
-            if (ig) ldIg.push(ig);
+            if (ig) ldPrimaryIg.push(ig);
             const fb = normalizeFacebookUrl(u);
-            if (fb) ldFb.push(fb);
+            if (fb) ldPrimaryFb.push(fb);
+        }
+        for (const u of ldSignals.secondarySameAs) {
+            const ig = normalizeInstagramUrl(u);
+            if (ig) ldSecondaryIg.push(ig);
+            const fb = normalizeFacebookUrl(u);
+            if (fb) ldSecondaryFb.push(fb);
         }
 
-        const linkIg = [];
-        const linkFb = [];
-        let linkPhone = "";
-        const hrefRe = /<(?:a|link)\b[^>]{0,1000}\bhref\s*=\s*(?:"([^"<>]{4,350})"|'([^'<>]{4,350})')/gi;
-        let hm;
-        let linkCount = 0;
-        while ((hm = hrefRe.exec(html)) !== null && linkCount < 1500) {
-            linkCount += 1;
-            const rawHref = (hm[1] || hm[2] || "").replace(/&amp;/gi, "&").trim();
-            if (!rawHref) continue;
-            if (!linkPhone && /^tel:/i.test(rawHref)) {
-                const p = formatPhoneDisplay(rawHref);
-                if (p) linkPhone = p;
-                continue;
-            }
-            const low = rawHref.toLowerCase();
-            if (low.includes("instagram.com") || low.includes("instagr.am")) {
-                const ig = normalizeInstagramUrl(rawHref);
-                if (ig) linkIg.push(ig);
-            } else if (low.includes("facebook.com") || low.includes("fb.com") || low.includes("fb.me")) {
-                const fb = normalizeFacebookUrl(rawHref);
-                if (fb) linkFb.push(fb);
-            }
+        // Scan og:see_also meta tags and <footer> blocks first so large nav menus never truncate footer social links.
+        const linkOut = { ig: [], fb: [], phone: "" };
+        const metaRe = /<meta\b[^>]{0,600}(?:property|name)\s*=\s*["']og:see_also["'][^>]{0,600}>/gi;
+        let mm;
+        let metaCount = 0;
+        while ((mm = metaRe.exec(html)) !== null && metaCount < 20) {
+            metaCount += 1;
+            const cm = /\bcontent\s*=\s*(?:"([^"<>]{4,400})"|'([^'<>]{4,400})')/i.exec(mm[0]);
+            const val = cm ? decodeBasicHtmlEntities(cm[1] || cm[2] || "").trim() : "";
+            if (!val) continue;
+            const ig = normalizeInstagramUrl(val);
+            if (ig) linkOut.ig.push(ig);
+            const fb = normalizeFacebookUrl(val);
+            if (fb) linkOut.fb.push(fb);
         }
+        const footerRe = /<footer\b[^>]*>([\s\S]{1,131072}?)<\/footer>/gi;
+        let fm;
+        let footerCount = 0;
+        while ((fm = footerRe.exec(html)) !== null && footerCount < 4) {
+            footerCount += 1;
+            scanLinksChunk(fm[1], linkOut, 400);
+        }
+        scanLinksChunk(html, linkOut, 2500);
 
-        let instagram = pickBestSocial(ldIg, placeTokens) || pickBestSocial(linkIg, placeTokens);
-        let facebook = pickBestSocial(ldFb, placeTokens) || pickBestSocial(linkFb, placeTokens);
-        const phone = ldSignals.phone || linkPhone;
+        let instagram = pickBestSocial(ldPrimaryIg, placeTokens)
+            || pickBestSocial(linkOut.ig, placeTokens)
+            || pickBestSocial(ldSecondaryIg, placeTokens);
+        let facebook = pickBestSocial(ldPrimaryFb, placeTokens)
+            || pickBestSocial(linkOut.fb, placeTokens)
+            || pickBestSocial(ldSecondaryFb, placeTokens);
+        const phone = ldSignals.primaryPhone || ldSignals.secondaryPhone || linkOut.phone;
 
         // Tier 3 fallback for SPA/JSON-hydrated pages (Wix/Squarespace/Next.js) where links live in inline JSON.
         if (!instagram || !facebook) {
@@ -822,12 +948,11 @@
             const rawUrlRe = /https?:(?:\\\/|\\u002[fF]|\/){2}(?:[a-z0-9-]+\.)?(?:instagram\.com|instagr\.am|facebook\.com|fb\.com|fb\.me)(?:\\\/|\\u002[fF]|\/)(?:\\\/|\\u002[fF]|[^\s"'<>\\){}\]]){1,220}/gi;
             let rm;
             let rawCount = 0;
-            while ((rm = rawUrlRe.exec(html)) !== null && rawCount < 200) {
+            while ((rm = rawUrlRe.exec(html)) !== null && rawCount < 250) {
                 rawCount += 1;
                 const candidate = rm[0]
                     .replace(/\\\//g, "/")
-                    .replace(/\\u002[fF]/g, "/")
-                    .replace(/&amp;/gi, "&");
+                    .replace(/\\u002[fF]/g, "/");
                 if (!instagram) {
                     const ig = normalizeInstagramUrl(candidate);
                     if (ig) rawIg.push(ig);
@@ -853,53 +978,122 @@
         "suite", "unit", "united", "states", "usa", "north", "south", "east", "west",
     ]);
 
-    function distinctiveTokens(str, minLen = 3) {
+    const ADDR_STOP_WORDS = new Set([
+        ...MATCH_STOP_WORDS,
+        "main", "park", "high", "king", "queen", "church", "state", "broad",
+        "first", "second", "third", "water", "spring", "mill", "washington",
+        "lincoln", "elm", "oak", "maple", "pine", "cedar", "lake", "hill",
+        "river", "bay", "union", "school", "central", "post", "office",
+        "front", "wall", "bridge", "harbor", "station", "court", "place",
+        "circle", "terrace", "plaza", "square", "floor", "building",
+    ]);
+
+    function foldTextForMatch(str) {
         return clean(str)
-            .toLowerCase()
             .normalize("NFKD")
             .replace(/[\u0300-\u036f]/g, "")
-            .replace(/[^a-z0-9]+/g, " ")
-            .trim()
-            .split(/\s+/)
-            .filter((t) => t.length >= minLen && !MATCH_STOP_WORDS.has(t));
+            .toLowerCase();
+    }
+
+    function unicodeTokens(str, minLen = 2, stopSet = MATCH_STOP_WORDS) {
+        const folded = foldTextForMatch(str);
+        const matches = folded.match(/[\p{L}\p{N}]+/gu) || [];
+        return matches.filter((t) => {
+            if (stopSet.has(t)) return false;
+            const isAscii = /^[a-z0-9]+$/.test(t);
+            return isAscii ? t.length >= minLen : t.length >= 2;
+        });
+    }
+
+    function extractVisibleTextForMatch(html) {
+        const extras = [];
+        const titleM = /<title\b[^>]*>([\s\S]{1,500}?)<\/title>/i.exec(html);
+        if (titleM) extras.push(titleM[1]);
+        const metaRe = /<meta\b[^>]{0,600}(?:name|property)\s*=\s*["'](?:description|og:title|og:site_name|og:description|twitter:title)["'][^>]{0,600}>/gi;
+        let mm;
+        let mc = 0;
+        while ((mm = metaRe.exec(html)) !== null && mc < 12) {
+            mc += 1;
+            const cm = /\bcontent\s*=\s*(?:"([^"<>]{1,500})"|'([^'<>]{1,500})')/i.exec(mm[0]);
+            if (cm) extras.push(cm[1] || cm[2] || "");
+        }
+        const ldRe = /<script\b[^>]*type\s*=\s*["']application\/ld\+json(?:\s*;[^"']*)?["'][^>]*>([\s\S]{1,32768}?)<\/script>/gi;
+        let lm;
+        let lc = 0;
+        while ((lm = ldRe.exec(html)) !== null && lc < 8) {
+            lc += 1;
+            // Extract string values only (never keys/URLs) by stripping JSON syntax noise cleanly.
+            extras.push(lm[1].replace(/"[^"]+"\s*:/g, " "));
+        }
+        const stripped = html
+            .replace(/<!--[\s\S]*?-->/g, " ")
+            .replace(/<(script|style|noscript|svg|template)\b[^>]*>[\s\S]*?<\/\1>/gi, " ")
+            .replace(/<[^>]+>/g, " ");
+        return decodeBasicHtmlEntities(`${extras.join(" ")} ${stripped}`).replace(/&nbsp;/gi, " ");
     }
 
     /**
      * Verify fetched HTML plausibly belongs to the target business before trusting a client-supplied hintUrl.
+     * Matches visible page text (tags/scripts stripped) with Unicode word-boundary tokens.
      * Returns { ok, strong } where `ok` requires name match and `strong` also verifies location/phone/domain.
      */
     function htmlMatchesPlace(rawHtml, { name = "", address = "", phone = "", url = "" } = {}) {
         const html = String(rawHtml || "").slice(0, 786432);
         if (!html) return { ok: false, strong: false };
-        const low = html.toLowerCase();
-        const nameToks = [...new Set(distinctiveTokens(name, 3))];
+        const nameToks = [...new Set(unicodeTokens(name, 3, MATCH_STOP_WORDS))];
         if (!nameToks.length) return { ok: false, strong: false };
 
+        const visible = extractVisibleTextForMatch(html);
+        const foldedVisible = foldTextForMatch(visible);
+        const wordSet = new Set(foldedVisible.match(/[\p{L}\p{N}]+/gu) || []);
+
+        // Match exact words, or compound visible words (e.g. "pickledonion") when token >= 4 chars.
         let nameHits = 0;
         for (const tok of nameToks) {
-            if (low.includes(tok)) nameHits += 1;
+            if (wordSet.has(tok)) {
+                nameHits += 1;
+            } else if (tok.length >= 4) {
+                for (const w of wordSet) {
+                    if (w.length > tok.length && w.includes(tok)) { nameHits += 1; break; }
+                }
+            }
         }
         const neededNameHits = nameToks.length === 1 ? 1 : Math.min(2, nameToks.length);
-        const matchesName = nameHits >= neededNameHits;
-        if (!matchesName) return { ok: false, strong: false };
+        if (nameHits < neededNameHits) return { ok: false, strong: false };
 
         // Check hostname overlap (e.g. pickledattheonion.com or starbucks.com).
         let hostMatch = false;
         try {
             const host = new URL(url).hostname.toLowerCase().replace(/^www\./, "");
-            hostMatch = nameToks.some((t) => t.length >= 4 && host.includes(t));
+            hostMatch = nameToks.some((t) => /^[a-z0-9]+$/.test(t) && t.length >= 4 && host.includes(t));
         } catch { /* ignore */ }
 
-        // Check street/city/postal or phone digits in HTML.
+        // Check postal code, city/street word, or phone digits in visible text.
         let locMatch = false;
         const addrStr = clean(address);
         if (addrStr) {
-            const zipM = /\b(\d{5})\b/.exec(addrStr);
-            if (zipM && low.includes(zipM[1])) locMatch = true;
+            const usZip = /\b(\d{5})(?:-\d{4})?\b/.exec(addrStr);
+            if (usZip && wordSet.has(usZip[1])) locMatch = true;
             if (!locMatch) {
-                const addrToks = [...new Set(distinctiveTokens(addrStr, 4))].filter((t) => !/^\d+$/.test(t));
+                const caPost = /\b([A-Z]\d[A-Z])\s*(\d[A-Z]\d)\b/i.exec(addrStr);
+                if (caPost) {
+                    const p1 = caPost[1].toLowerCase();
+                    const p2 = caPost[2].toLowerCase();
+                    if ((wordSet.has(p1) && wordSet.has(p2)) || wordSet.has(`${p1}${p2}`)) locMatch = true;
+                }
+            }
+            if (!locMatch) {
+                const ukPost = /\b([A-Z]{1,2}\d[A-Z\d]?)\s*(\d[A-Z]{2})\b/i.exec(addrStr);
+                if (ukPost) {
+                    const p1 = ukPost[1].toLowerCase();
+                    const p2 = ukPost[2].toLowerCase();
+                    if ((wordSet.has(p1) && wordSet.has(p2)) || wordSet.has(`${p1}${p2}`)) locMatch = true;
+                }
+            }
+            if (!locMatch) {
+                const addrToks = [...new Set(unicodeTokens(addrStr, 4, ADDR_STOP_WORDS))].filter((t) => !/^\d+$/.test(t));
                 for (const t of addrToks) {
-                    if (low.includes(t)) { locMatch = true; break; }
+                    if (wordSet.has(t)) { locMatch = true; break; }
                 }
             }
         }
@@ -907,8 +1101,10 @@
             const digits = String(phone).replace(/\D/g, "");
             const last7 = digits.slice(-7);
             if (last7.length === 7) {
-                const formatted7 = `${last7.slice(0, 3)}-${last7.slice(3)}`;
-                if (low.includes(last7) || low.includes(formatted7)) locMatch = true;
+                const phoneCandidates = visible.match(/[+\d][\d\s().-]{6,22}\d/g) || [];
+                for (const cand of phoneCandidates) {
+                    if (cand.replace(/\D/g, "").endsWith(last7)) { locMatch = true; break; }
+                }
             }
         }
 
@@ -916,6 +1112,7 @@
     }
 
     const FRACTIONAL_OFFSET_TZ = {
+        "-570": "Pacific/Marquesas",
         "-210": "America/St_Johns",
         "-150": "America/St_Johns",
         "210": "Asia/Tehran",
@@ -923,6 +1120,7 @@
         "330": "Asia/Kolkata",
         "345": "Asia/Kathmandu",
         "390": "Asia/Yangon",
+        "525": "Australia/Eucla",
         "570": "Australia/Adelaide",
         "630": "Australia/Adelaide",
         "765": "Pacific/Chatham",
@@ -956,9 +1154,9 @@
     function parseGmtOffsetMinutes(label) {
         const s = String(label || "").trim();
         if (s === "GMT" || s === "UTC") return 0;
-        const m = /^(?:GMT|UTC)([+-])(\d{1,2})(?::(\d{2}))?$/.exec(s);
+        const m = /^(?:GMT|UTC)([+-\u2212])(\d{1,2})(?::(\d{2}))?$/.exec(s);
         if (!m) return 0;
-        const sign = m[1] === "-" ? -1 : 1;
+        const sign = (m[1] === "-" || m[1] === "\u2212") ? -1 : 1;
         return sign * (Number(m[2]) * 60 + Number(m[3] || 0));
     }
 
@@ -1006,8 +1204,9 @@
     }
 
     function findYearTransitions(timeZone, targetYear) {
-        const startMs = Date.UTC(targetYear, 0, 1, 12, 0, 0);
-        const endMs = Date.UTC(targetYear + 1, 0, 1, 12, 0, 0);
+        // Widen the UTC scan window by ±1 day so Jan 1 transitions in UTC+13/+14 zones are never missed.
+        const startMs = Date.UTC(targetYear, 0, 1, 0, 0, 0) - 86400000;
+        const endMs = Date.UTC(targetYear + 1, 0, 2, 0, 0, 0);
         const stepMs = 14 * 86400000;
         const samples = [];
         for (let ms = startMs; ms < endMs; ms += stepMs) {
@@ -1039,48 +1238,51 @@
                 toOff,
                 tzName: zoneShortNameAt(timeZone, hi + 3600000),
                 dtstart: onset.stamp,
+                wallTime: `${pad2(onset.h)}${pad2(onset.mi)}`,
                 rrule: `FREQ=YEARLY;BYMONTH=${onset.m};BYDAY=${nth}${BYDAY[onset.dow]}`,
             });
         }
         return { samples, transitions };
     }
 
-    /** Synthesize a valid RFC 5545 VTIMEZONE block for any IANA zone (handles regular DST, abolished DST, and lunar DST). */
+    /** Synthesize a valid RFC 5545 VTIMEZONE block for any IANA zone (regular DST, abolished DST, or shifting/lunar DST). */
     function buildVtimezone(timeZone, year) {
         if (!timeZone || timeZone === "UTC" || !isValidTimeZone(timeZone)) return [];
-        const y = Math.max(1971, Number(year) || new Date().getUTCFullYear());
+        const y = Math.max(1972, Number(year) || new Date().getUTCFullYear());
         const cacheKey = `${timeZone}|${y}`;
         const hit = vtimezoneCache.get(cacheKey);
         if (hit) return hit;
 
+        const prev = findYearTransitions(timeZone, y - 1);
         const cur = findYearTransitions(timeZone, y);
         const next = findYearTransitions(timeZone, y + 1);
+        const next2 = findYearTransitions(timeZone, y + 2);
         const out = ["BEGIN:VTIMEZONE", `TZID:${timeZone}`];
 
-        if (next.transitions.length === 0) {
-            // No recurring future DST (either non-DST zone or zone abolishing DST in `y`, e.g. Yukon/BC/etc.).
-            if (cur.transitions.length === 0) {
-                const off = cur.samples[0].off;
-                const tzName = zoneShortNameAt(timeZone, cur.samples[0].ms);
-                out.push(
-                    "BEGIN:STANDARD",
-                    "DTSTART:19700101T000000",
-                    `TZOFFSETFROM:${formatIcsOffset(off)}`,
-                    `TZOFFSETTO:${formatIcsOffset(off)}`,
-                    `TZNAME:${tzName}`,
-                    "END:STANDARD",
-                );
+        const emitBaseline = (sample) => {
+            out.push(
+                "BEGIN:STANDARD",
+                "DTSTART:19700101T000000",
+                `TZOFFSETFROM:${formatIcsOffset(sample.off)}`,
+                `TZOFFSETTO:${formatIcsOffset(sample.off)}`,
+                `TZNAME:${zoneShortNameAt(timeZone, sample.ms)}`,
+                "END:STANDARD",
+            );
+        };
+
+        const samePair = (a, b) => a.length === 2 && b.length === 2 &&
+            a[0].kind === b[0].kind && a[1].kind === b[1].kind &&
+            a[0].fromOff === b[0].fromOff && a[0].toOff === b[0].toOff &&
+            a[1].fromOff === b[1].fromOff && a[1].toOff === b[1].toOff &&
+            a[0].rrule === b[0].rrule && a[1].rrule === b[1].rrule &&
+            a[0].wallTime === b[0].wallTime && a[1].wallTime === b[1].wallTime;
+
+        if (next.transitions.length === 0 && next2.transitions.length === 0) {
+            if (prev.transitions.length === 0 && cur.transitions.length === 0) {
+                emitBaseline(cur.samples[0]);
             } else {
-                const initialOff = cur.samples[0].off;
-                out.push(
-                    "BEGIN:STANDARD",
-                    "DTSTART:19700101T000000",
-                    `TZOFFSETFROM:${formatIcsOffset(initialOff)}`,
-                    `TZOFFSETTO:${formatIcsOffset(initialOff)}`,
-                    `TZNAME:${zoneShortNameAt(timeZone, cur.samples[0].ms)}`,
-                    "END:STANDARD",
-                );
-                for (const tr of cur.transitions) {
+                emitBaseline(prev.samples[0]);
+                for (const tr of [...prev.transitions, ...cur.transitions]) {
                     out.push(
                         `BEGIN:${tr.kind}`,
                         `DTSTART:${tr.dtstart}`,
@@ -1091,41 +1293,43 @@
                     );
                 }
             }
-        } else if (next.transitions.length === 2 && next.transitions[0].kind !== next.transitions[1].kind) {
-            // Standard paired annual DST. Prefer `y - 1` anchor when its transition pair matches `y + 1`
-            // so VTIMEZONE DTSTART strictly precedes Jan 1 of `y` (RFC 5545 §3.6.5).
-            const prev = findYearTransitions(timeZone, y - 1);
-            const samePair = (a, b) => a.length === 2 && b.length === 2 &&
-                a[0].kind === b[0].kind && a[1].kind === b[1].kind &&
-                a[0].fromOff === b[0].fromOff && a[0].toOff === b[0].toOff &&
-                a[1].fromOff === b[1].fromOff && a[1].toOff === b[1].toOff;
-            const useTransitions = samePair(prev.transitions, next.transitions)
-                ? prev.transitions
-                : (samePair(cur.transitions, next.transitions) ? cur.transitions : next.transitions);
-            for (const tr of useTransitions) {
-                out.push(
-                    `BEGIN:${tr.kind}`,
-                    `DTSTART:${tr.dtstart}`,
-                    `TZOFFSETFROM:${formatIcsOffset(tr.fromOff)}`,
-                    `TZOFFSETTO:${formatIcsOffset(tr.toOff)}`,
-                    `TZNAME:${tr.tzName}`,
-                    `RRULE:${tr.rrule}`,
-                    `END:${tr.kind}`,
-                );
+        } else if (next.transitions.length === 2 && next.transitions[0].kind !== next.transitions[1].kind && samePair(next.transitions, next2.transitions)) {
+            // Stable paired annual DST across y+1..y+2: anchor at y-2 if identical so every DTSTART strictly precedes Dec 15 of y-1.
+            const prev2 = findYearTransitions(timeZone, y - 2);
+            const useTransitions = samePair(prev2.transitions, next.transitions) && samePair(prev.transitions, next.transitions) && samePair(cur.transitions, next.transitions)
+                ? prev2.transitions
+                : (samePair(prev.transitions, next.transitions) && samePair(cur.transitions, next.transitions)
+                    ? prev.transitions
+                    : null);
+            if (useTransitions) {
+                for (const tr of useTransitions) {
+                    out.push(
+                        `BEGIN:${tr.kind}`,
+                        `DTSTART:${tr.dtstart}`,
+                        `TZOFFSETFROM:${formatIcsOffset(tr.fromOff)}`,
+                        `TZOFFSETTO:${formatIcsOffset(tr.toOff)}`,
+                        `TZNAME:${tr.tzName}`,
+                        `RRULE:${tr.rrule}`,
+                        `END:${tr.kind}`,
+                    );
+                }
+            } else {
+                emitBaseline(prev.samples[0]);
+                for (const tr of [...prev.transitions, ...cur.transitions, ...next.transitions, ...next2.transitions]) {
+                    out.push(
+                        `BEGIN:${tr.kind}`,
+                        `DTSTART:${tr.dtstart}`,
+                        `TZOFFSETFROM:${formatIcsOffset(tr.fromOff)}`,
+                        `TZOFFSETTO:${formatIcsOffset(tr.toOff)}`,
+                        `TZNAME:${tr.tzName}`,
+                        `END:${tr.kind}`,
+                    );
+                }
             }
         } else {
-            // Complex / lunar DST (e.g. Ramadan pause in Morocco/Palestine): emit exact non-recurring transitions across y-1..y+1.
-            const prev = findYearTransitions(timeZone, y - 1);
-            const initialOff = prev.samples[0].off;
-            out.push(
-                "BEGIN:STANDARD",
-                "DTSTART:19700101T000000",
-                `TZOFFSETFROM:${formatIcsOffset(initialOff)}`,
-                `TZOFFSETTO:${formatIcsOffset(initialOff)}`,
-                `TZNAME:${zoneShortNameAt(timeZone, prev.samples[0].ms)}`,
-                "END:STANDARD",
-            );
-            for (const tr of [...prev.transitions, ...cur.transitions, ...next.transitions]) {
+            // Complex / lunar / shifting DST (e.g. Morocco, Palestine, Chile, Israel, Egypt): emit exact non-recurring transitions across y-1..y+2.
+            emitBaseline(prev.samples[0]);
+            for (const tr of [...prev.transitions, ...cur.transitions, ...next.transitions, ...next2.transitions]) {
                 out.push(
                     `BEGIN:${tr.kind}`,
                     `DTSTART:${tr.dtstart}`,
@@ -1316,17 +1520,28 @@
 
         const easter = easterSunday(year);
         if (mode === "ca") {
+            const addCaObserved = (month, day, name) => {
+                const literal = fixedHoliday(year, month, day, name, true);
+                list.push(literal);
+                if (literal.dow === 6) {
+                    const obs = shiftHolidayDate(literal, 2, `${name} (Observed)`, true);
+                    if (obs.y === year) list.push(obs);
+                } else if (literal.dow === 0) {
+                    const obs = shiftHolidayDate(literal, 1, `${name} (Observed)`, true);
+                    if (obs.y === year) list.push(obs);
+                }
+            };
+            addCaObserved(1, 1, "New Year's Day");
             list.push(
-                fixedHoliday(year, 1, 1, "New Year's Day", true),
                 shiftHolidayDate(easter, -2, "Good Friday", true),
                 victoriaDay(year),
-                fixedHoliday(year, 7, 1, "Canada Day", true),
-                { ...nthWeekdayOfMonth(year, 9, 1, 1), name: "Labour Day", major: true },
-                fixedHoliday(year, 9, 30, "Truth & Reconciliation Day", true),
-                { ...nthWeekdayOfMonth(year, 10, 1, 2), name: "Thanksgiving", major: true },
-                fixedHoliday(year, 11, 11, "Remembrance Day", true),
-                fixedHoliday(year, 12, 25, "Christmas Day", true),
             );
+            addCaObserved(7, 1, "Canada Day");
+            list.push({ ...nthWeekdayOfMonth(year, 9, 1, 1), name: "Labour Day", major: true });
+            addCaObserved(9, 30, "Truth & Reconciliation Day");
+            list.push({ ...nthWeekdayOfMonth(year, 10, 1, 2), name: "Thanksgiving", major: true });
+            addCaObserved(11, 11, "Remembrance Day");
+            addCaObserved(12, 25, "Christmas Day");
             return cachePut(holidayYearCache, cacheKey, finalizeHolidayList(list));
         }
 
@@ -1415,7 +1630,7 @@
             .replace(/\\/g, "\\\\")
             .replace(/;/g, "\\;")
             .replace(/,/g, "\\,")
-            .replace(/\r?\n/g, "\\n");
+            .replace(/\r\n|\r|\n/g, "\\n");
     }
 
     const ASCII_LINE_RE = /^[\x20-\x7e]*$/;
@@ -1426,8 +1641,11 @@
             const code = str.charCodeAt(i);
             if (code < 0x80) bytes += 1;
             else if (code < 0x800) bytes += 2;
-            else if (code >= 0xd800 && code <= 0xdbff) { bytes += 4; i += 1; }
-            else bytes += 3;
+            else if (code >= 0xd800 && code <= 0xdbff && i + 1 < str.length) {
+                const next = str.charCodeAt(i + 1);
+                if (next >= 0xdc00 && next <= 0xdfff) { bytes += 4; i += 1; }
+                else bytes += 3;
+            } else bytes += 3;
         }
         return bytes;
     }
@@ -1452,8 +1670,11 @@
             let n;
             if (code < 0x80) n = 1;
             else if (code < 0x800) n = 2;
-            else if (code >= 0xd800 && code <= 0xdbff && i + 1 < len) { n = 4; step = 2; }
-            else n = 3;
+            else if (code >= 0xd800 && code <= 0xdbff && i + 1 < len) {
+                const next = line.charCodeAt(i + 1);
+                if (next >= 0xdc00 && next <= 0xdfff) { n = 4; step = 2; }
+                else n = 3;
+            } else n = 3;
             if (bytes + n > limit) {
                 out.push(line.slice(start, i));
                 start = i;
@@ -1512,6 +1733,33 @@
         return `PT${rem}M`;
     }
 
+    function formatShortTime(min) {
+        const m = ((min % 1440) + 1440) % 1440;
+        const h24 = Math.floor(m / 60);
+        const mm = m % 60;
+        const suffix = h24 >= 12 ? "p" : "a";
+        const h12 = h24 % 12 || 12;
+        return mm ? `${h12}:${mm < 10 ? "0" : ""}${mm}${suffix}` : `${h12}${suffix}`;
+    }
+
+    function formatShortDay(ranges) {
+        if (!Array.isArray(ranges) || !ranges.length) return "";
+        if (ranges.length === 1 && ranges[0].start === 0 && ranges[0].end === 1440) return "24h";
+        return ranges.map((r) => `${formatShortTime(r.start)}–${formatShortTime(r.end)}`).join(", ");
+    }
+
+    function groupWeekByDay(days) {
+        const map = new Map();
+        for (let d = 0; d < 7; d++) {
+            const ranges = Array.isArray(days?.[d]) ? days[d] : [];
+            if (!ranges.length) continue;
+            const sig = ranges.map((r) => `${r.start}-${r.end}`).join(",");
+            if (!map.has(sig)) map.set(sig, { sig, ranges, days: [] });
+            map.get(sig).days.push(d);
+        }
+        return [...map.values()];
+    }
+
     function preparePlaceMeta(opts, now, timeZone, today) {
         const name = clean(opts.name).slice(0, 160) || "Place";
         const address = clean(opts.address).slice(0, 240);
@@ -1521,17 +1769,18 @@
         const safeWebsite = sanitizePublicWebUrl(opts.website);
         const safeInstagram = normalizeInstagramUrl(opts.instagram);
         const safeFacebook = normalizeFacebookUrl(opts.facebook);
-        const hasFeed = Boolean(sanitizeHttpsUrl(opts.feedUrl));
         const lat = Number(opts.lat);
         const lng = Number(opts.lng);
         const hasGeo = opts.lat !== null && opts.lat !== undefined && opts.lat !== "" &&
             opts.lng !== null && opts.lng !== undefined && opts.lng !== "" &&
-            Number.isFinite(lat) && Number.isFinite(lng) && Math.abs(lat) <= 90 && Math.abs(lng) <= 180;
+            Number.isFinite(lat) && Number.isFinite(lng) &&
+            Math.abs(lat) <= 90 && Math.abs(lng) <= 180 &&
+            !(lat === 0 && lng === 0);
         const appleMapsUrl = hasGeo
             ? `https://maps.apple.com/?ll=${lat.toFixed(6)},${lng.toFixed(6)}&q=${encodeURIComponent(name)}`
             : "";
         const key = String(opts.key || `${name}|${address}`);
-        const asOf = `${today.y}-${pad2(today.m)}-${pad2(today.d)}`;
+        const sequence = Number.isInteger(opts.sequence) && opts.sequence >= 0 ? opts.sequence : 1;
 
         const hasOsmPh = Array.isArray(opts.publicHoliday);
         const rawHolidayOpt = opts.holidays === undefined ? "" : String(opts.holidays);
@@ -1541,35 +1790,23 @@
             : (isHolidayMode(rawHolidayOpt)
                 ? rawHolidayOpt
                 : (hasOsmPh ? inferredMode : ""));
-        // Keep OSM modified public-holiday hours when present (even if user explicitly chose a regional calendar).
         const holidayRanges = hasOsmPh && opts.publicHoliday.length > 0 && rawHolidayOpt !== "none"
             ? opts.publicHoliday
             : [];
-        const yearStart = { y: today.y, m: 1, d: 1 };
-        const daysFromJan1 = Math.ceil((Date.UTC(today.y, today.m - 1, today.d) - Date.UTC(today.y, 0, 1)) / 86400000);
-        const holidaysList = holidayMode ? upcomingHolidays(yearStart, daysFromJan1 + 400, holidayMode) : [];
+        const anchorStart = { y: today.y - 1, m: 12, d: 15 };
+        const daysFromAnchor = Math.ceil((Date.UTC(today.y, today.m - 1, today.d) - Date.UTC(today.y - 1, 11, 15)) / 86400000);
+        const holidaysList = holidayMode ? upcomingHolidays(anchorStart, daysFromAnchor + 400, holidayMode) : [];
 
-        const holidayNotes = {
-            major: "Holidays: Excludes 6 major US holidays (plus observed weekend dates). Holiday hours vary — check before going.",
-            us: hasOsmPh && !rawHolidayOpt
-                ? "Holidays: Applies OpenStreetMap public-holiday rules on US federal holidays (plus observed dates). Check before going."
-                : "Holidays: Excludes 11 US federal holidays (plus observed weekend dates). Holiday hours vary — check before going.",
-            ca: "Holidays: Excludes Canada statutory holidays. Provincial and holiday weekend hours may differ — check before going.",
-            uk: "Holidays: Excludes UK bank holidays (including substitute weekdays). Check local holiday hours before going.",
-            eu: "Holidays: Excludes major EU public holidays. Local holiday hours may differ — check before going.",
+        const holidayLabels = {
+            major: "6 major US holidays excluded",
+            us: hasOsmPh && !rawHolidayOpt ? "US public holiday rules applied" : "US federal holidays excluded",
+            ca: "Canada statutory holidays excluded",
+            uk: "UK bank holidays excluded",
+            eu: "EU public holidays excluded",
         };
-
-        let holidayPolicyNote;
-        if (holidayMode && holidayRanges.length > 0) {
-            holidayPolicyNote = `Holidays: Modified public holiday hours (${formatDay(holidayRanges)}) on public holidays. Double-check holiday weekend hours before going.`;
-        } else if (holidayNotes[holidayMode]) {
-            holidayPolicyNote = holidayNotes[holidayMode];
-        } else {
-            holidayPolicyNote = "Holidays: Regular weekly hours only — holiday and long-weekend hours may differ. Check before going.";
-        }
-        if (holidayMode && !hasFeed) {
-            holidayPolicyNote += " Downloaded files include ~13 months of holiday dates; subscribe via feed URL for automatic yearly updates.";
-        }
+        const holidayPolicyNote = holidayMode && holidayRanges.length > 0
+            ? `Holidays: ${formatDay(holidayRanges)}`
+            : (holidayLabels[holidayMode] ? `Holidays: ${holidayLabels[holidayMode]}` : "");
 
         const contactLines = [
             ...(safePhone ? [`Phone: ${safePhone}`] : []),
@@ -1579,17 +1816,15 @@
         ];
         const weekLines = formatWeek(opts.days);
         const escapedDescTail = escapeText([
-            "Shown as Free on your calendar (does not block your schedule).",
             "",
-            `Weekly hours (as of ${asOf}):`,
+            "Hours:",
             ...weekLines,
-            "",
-            holidayPolicyNote,
+            ...(holidayPolicyNote ? ["", holidayPolicyNote] : []),
             ...(contactLines.length ? ["", ...contactLines] : []),
             ...(appleMapsUrl || safeUrl || safeSiteUrl ? [""] : []),
             ...(appleMapsUrl ? [`Apple Maps: ${appleMapsUrl}`] : []),
             ...(safeUrl ? [`Google Maps: ${safeUrl}`] : []),
-            ...(safeSiteUrl ? [`View or share calendar: ${safeSiteUrl}`] : []),
+            ...(safeSiteUrl ? [`9-5.app: ${safeSiteUrl}`] : []),
         ].join("\n"));
 
         return {
@@ -1603,6 +1838,7 @@
             safeUrl,
             urlLine: safeUrl ? `URL:${safeUrl}` : "",
             uidHash: hash(key),
+            sequence,
             holidayPolicyNote,
             holidayRanges,
             holidaysList,
@@ -1611,10 +1847,12 @@
     }
 
     /** Append all VEVENT lines for one place directly into `lines` (no double folding or regex scraping). */
-    function appendPlaceEventLines(opts, { timeZone, today, dtstamp, emitEmptyNotice = true }, lines) {
+    function appendPlaceEventLines(opts, { timeZone, today, dtstamp, emitEmptyNotice = true, style = "blocks" }, lines) {
         const meta = preparePlaceMeta(opts, null, timeZone, today);
-        const yearStartMs = Date.UTC(today.y, 0, 1);
-        const yearStartDow = new Date(yearStartMs).getUTCDay();
+        const isAllDayStyle = style === "allday";
+        // Anchor DTSTART starting Dec 15 of previous year so active Dec 31 -> Jan 1 overnight shifts are never dropped.
+        const anchorStartMs = Date.UTC(today.y - 1, 11, 15);
+        const anchorStartDow = new Date(anchorStartMs).getUTCDay();
         const todayMs = Date.UTC(today.y, today.m - 1, today.d);
 
         const appendEventLocationAndMeta = (headline, isAllDay = false) => {
@@ -1630,24 +1868,18 @@
             lines.push("X-MICROSOFT-CDO-BUSYSTATUS:FREE", "TRANSP:TRANSPARENT", "END:VEVENT");
         };
 
-        const groups = groupWeek(opts.days);
         const excludedKeys = meta.holidaysList.length ? new Set(meta.holidaysList.map((h) => h.key)) : null;
         const openWeekdays = new Set();
         let eventCount = 0;
         const regularHeadline = `${meta.name} — Opening hours`;
 
-        for (const g of groups) {
-            eventCount += 1;
-            for (const d of g.days) openWeekdays.add(d);
-            // Anchor DTSTART stably to the first non-excluded matching weekday in today's year so:
-            // (1) UID + DTSTART stay stable across refreshes, (2) active overnight shifts are included,
-            // (3) early January never collides with a spring-forward/fall-back DST instant.
+        const pickAnchorBase = (dayList) => {
             let offset = 0;
-            let baseMs = yearStartMs;
-            while (offset < 370) {
-                const candDow = (yearStartDow + offset) % 7;
-                if (g.days.includes(candDow)) {
-                    baseMs = yearStartMs + offset * 86400000;
+            let baseMs = anchorStartMs;
+            while (offset < 380) {
+                const candDow = (anchorStartDow + offset) % 7;
+                if (dayList.includes(candDow)) {
+                    baseMs = anchorStartMs + offset * 86400000;
                     if (!excludedKeys) break;
                     const dt = new Date(baseMs);
                     const candKey = dateKey(dt.getUTCFullYear(), dt.getUTCMonth() + 1, dt.getUTCDate());
@@ -1656,45 +1888,100 @@
                 offset += 1;
             }
             const baseDt = new Date(baseMs);
-            const base = { y: baseDt.getUTCFullYear(), m: baseDt.getUTCMonth() + 1, d: baseDt.getUTCDate() };
-            const byday = g.days.map((d) => BYDAY[d]).join(",");
-            const summaryLabel = g.start === 0 && g.end === 1440 ? `${meta.name} (Open 24h)` : `${meta.name} (Open)`;
-            const durProp = `DURATION:${formatIcsDuration(g.end - g.start)}`;
-            lines.push(
-                "BEGIN:VEVENT",
-                `UID:${meta.uidHash}-${byday.replace(/,/g, "")}-${g.start}-${g.end}@9-5.app`,
-                `DTSTAMP:${dtstamp}`,
-                "SEQUENCE:1",
-                icsDateTimeProp("DTSTART", timeZone, base, g.start),
-                durProp,
-                `RRULE:FREQ=WEEKLY;BYDAY=${byday}`,
-            );
-            for (const h of meta.holidaysList) {
-                if (g.days.includes(h.dow) && Date.UTC(h.y, h.m - 1, h.d) > baseMs) {
-                    lines.push(icsDateTimeProp("EXDATE", timeZone, h, g.start));
+            return {
+                baseMs,
+                base: { y: baseDt.getUTCFullYear(), m: baseDt.getUTCMonth() + 1, d: baseDt.getUTCDate() },
+            };
+        };
+
+        if (isAllDayStyle) {
+            const dayGroups = groupWeekByDay(opts.days);
+            for (const g of dayGroups) {
+                eventCount += 1;
+                for (const d of g.days) openWeekdays.add(d);
+                const { baseMs, base } = pickAnchorBase(g.days);
+                const byday = g.days.map((d) => BYDAY[d]).join(",");
+                const shortLabel = formatShortDay(g.ranges);
+                const summaryLabel = `${meta.name} · ${shortLabel}`;
+                lines.push(
+                    "BEGIN:VEVENT",
+                    `UID:${meta.uidHash}-ad-${byday.replace(/,/g, "")}-${hash(g.sig)}@9-5.app`,
+                    `DTSTAMP:${dtstamp}`,
+                    `SEQUENCE:${meta.sequence}`,
+                    `DTSTART;VALUE=DATE:${icsDate(base, 0)}`,
+                    "DURATION:P1D",
+                    `RRULE:FREQ=WEEKLY;BYDAY=${byday}`,
+                );
+                for (const h of meta.holidaysList) {
+                    if (g.days.includes(h.dow) && Date.UTC(h.y, h.m - 1, h.d) > baseMs) {
+                        lines.push(`EXDATE;VALUE=DATE:${icsDate(h, 0)}`);
+                    }
                 }
+                lines.push(`SUMMARY:${escapeText(summaryLabel)}`);
+                appendEventLocationAndMeta(`${meta.name} — ${formatDay(g.ranges)}`, true);
             }
-            lines.push(`SUMMARY:${escapeText(summaryLabel)}`);
-            appendEventLocationAndMeta(regularHeadline, false);
+        } else {
+            const groups = groupWeek(opts.days);
+            for (const g of groups) {
+                eventCount += 1;
+                for (const d of g.days) openWeekdays.add(d);
+                const { baseMs, base } = pickAnchorBase(g.days);
+                const byday = g.days.map((d) => BYDAY[d]).join(",");
+                const is24h = g.start === 0 && g.end === 1440;
+                const summaryLabel = is24h ? `${meta.name} (Open 24h)` : `${meta.name} (Open)`;
+                // Use P1D for 24-hour blocks so DST transitions never cause 1-hour overlaps or gaps.
+                const durProp = is24h ? "DURATION:P1D" : `DURATION:${formatIcsDuration(g.end - g.start)}`;
+                lines.push(
+                    "BEGIN:VEVENT",
+                    `UID:${meta.uidHash}-${byday.replace(/,/g, "")}-${g.start}-${g.end}@9-5.app`,
+                    `DTSTAMP:${dtstamp}`,
+                    `SEQUENCE:${meta.sequence}`,
+                    icsDateTimeProp("DTSTART", timeZone, base, g.start),
+                    durProp,
+                    `RRULE:FREQ=WEEKLY;BYDAY=${byday}`,
+                );
+                for (const h of meta.holidaysList) {
+                    if (g.days.includes(h.dow) && Date.UTC(h.y, h.m - 1, h.d) > baseMs) {
+                        lines.push(icsDateTimeProp("EXDATE", timeZone, h, g.start));
+                    }
+                }
+                lines.push(`SUMMARY:${escapeText(summaryLabel)}`);
+                appendEventLocationAndMeta(regularHeadline, false);
+            }
         }
 
-        // Emit explicit holiday exceptions (either all-day Closed notice or modified holiday hours)
-        // for holidays from yesterday onward (avoiding past-year clutter while covering today & next 400 days).
+        // Emit explicit holiday exceptions (all-day Closed notice or modified holiday hours) from yesterday onward.
         const noticeCutoffMs = todayMs - 86400000;
         for (const h of meta.holidaysList) {
             if (Date.UTC(h.y, h.m - 1, h.d) < noticeCutoffMs) continue;
             if (meta.holidayRanges.length > 0) {
-                for (const r of meta.holidayRanges) {
+                if (isAllDayStyle) {
                     eventCount += 1;
                     lines.push(
                         "BEGIN:VEVENT",
-                        `UID:${meta.uidHash}-hol-${h.key}-${r.start}-${r.end}@9-5.app`,
+                        `UID:${meta.uidHash}-ad-hol-${h.key}@9-5.app`,
                         `DTSTAMP:${dtstamp}`,
-                        icsDateTimeProp("DTSTART", timeZone, h, r.start),
-                        icsDateTimeProp("DTEND", timeZone, h, r.end),
-                        `SUMMARY:${escapeText(`${meta.name} — Holiday Hours (${h.name})`)}`,
+                        `SEQUENCE:${meta.sequence}`,
+                        `DTSTART;VALUE=DATE:${icsDate(h, 0)}`,
+                        `DTEND;VALUE=DATE:${icsDate(h, 1)}`,
+                        `SUMMARY:${escapeText(`${meta.name} · ${formatShortDay(meta.holidayRanges)} (${h.name})`)}`,
                     );
-                    appendEventLocationAndMeta(`${meta.name} — Holiday hours for ${h.name} (${formatDay([r])})`, false);
+                    appendEventLocationAndMeta(`${meta.name} — Holiday hours for ${h.name} (${formatDay(meta.holidayRanges)})`, true);
+                } else {
+                    for (const r of meta.holidayRanges) {
+                        eventCount += 1;
+                        const is24h = r.start === 0 && r.end === 1440;
+                        lines.push(
+                            "BEGIN:VEVENT",
+                            `UID:${meta.uidHash}-hol-${h.key}-${r.start}-${r.end}@9-5.app`,
+                            `DTSTAMP:${dtstamp}`,
+                            `SEQUENCE:${meta.sequence}`,
+                            icsDateTimeProp("DTSTART", timeZone, h, r.start),
+                            is24h ? "DURATION:P1D" : icsDateTimeProp("DTEND", timeZone, h, r.end),
+                            `SUMMARY:${escapeText(`${meta.name} — Holiday Hours (${h.name})`)}`,
+                        );
+                        appendEventLocationAndMeta(`${meta.name} — Holiday hours for ${h.name} (${formatDay([r])})`, false);
+                    }
                 }
             } else if (openWeekdays.has(h.dow)) {
                 eventCount += 1;
@@ -1702,49 +1989,51 @@
                     "BEGIN:VEVENT",
                     `UID:${meta.uidHash}-hol-${h.key}-closed@9-5.app`,
                     `DTSTAMP:${dtstamp}`,
+                    `SEQUENCE:${meta.sequence}`,
                     `DTSTART;VALUE=DATE:${icsDate(h, 0)}`,
                     `DTEND;VALUE=DATE:${icsDate(h, 1)}`,
                     `SUMMARY:${escapeText(`${meta.name} — Holiday (${h.name})`)}`,
                 );
-                appendEventLocationAndMeta(`${meta.name} — Excluded for ${h.name} (check holiday hours before going)`, true);
+                appendEventLocationAndMeta(`${meta.name} — Excluded for ${h.name}`, true);
             }
         }
 
-        // RFC 5545 §3.6 requires at least one component inside VCALENDAR. If a place has no open hours
-        // (e.g. a subscribed business later closed), emit a single Free notice so clients refresh cleanly.
+        // RFC 5545 §3.6 requires at least one component inside VCALENDAR; anchor stably to Jan 1 so ETag stays cacheable.
         if (eventCount === 0 && emitEmptyNotice) {
             eventCount = 1;
+            const jan1 = { y: today.y, m: 1, d: 1 };
             lines.push(
                 "BEGIN:VEVENT",
                 `UID:${meta.uidHash}-no-hours@9-5.app`,
                 `DTSTAMP:${dtstamp}`,
-                `DTSTART;VALUE=DATE:${icsDate(today, 0)}`,
-                `DTEND;VALUE=DATE:${icsDate(today, 1)}`,
+                `SEQUENCE:${meta.sequence}`,
+                `DTSTART;VALUE=DATE:${icsDate(jan1, 0)}`,
+                `DTEND;VALUE=DATE:${icsDate(jan1, 1)}`,
                 `SUMMARY:${escapeText(`${meta.name} — Hours Not Listed`)}`,
             );
-            appendEventLocationAndMeta(`${meta.name} — No opening hours currently listed`, true);
+            appendEventLocationAndMeta(`${meta.name} — No opening hours listed`, true);
         }
 
         return { meta, eventCount };
     }
 
     /**
-     * Build an .ics calendar with one weekly recurring event per group of
-     * identical opening ranges, plus optional holiday exclusions/overrides,
-     * RFC 5545 VTIMEZONE, RFC 7986 calendar metadata/color, and Apple Maps GEO metadata.
-     * opts: { name, address, url, siteUrl, feedUrl, lat, lng, days, timeZone, key, now, refresh, holidays, publicHoliday, calName }
+     * Build an .ics calendar with weekly recurring opening hours (timed blocks or compact all-day bars),
+     * optional holiday exclusions/overrides, RFC 5545 VTIMEZONE, RFC 7986 metadata, and Apple Maps GEO.
+     * opts: { name, address, url, siteUrl, feedUrl, lat, lng, days, timeZone, key, now, refresh, holidays, publicHoliday, calName, style, sequence }
      */
     function buildIcs(opts) {
         const timeZone = isValidTimeZone(opts.timeZone) ? opts.timeZone : "UTC";
         const now = opts.now || new Date();
         const today = localToday(now, timeZone);
         const dtstamp = icsUtc(now);
+        const style = opts.style === "allday" ? "allday" : "blocks";
         const safeFeedUrl = sanitizeHttpsUrl(opts.feedUrl);
         const eventLines = [];
-        const { meta } = appendPlaceEventLines(opts, { timeZone, today, dtstamp, emitEmptyNotice: true }, eventLines);
+        const { meta } = appendPlaceEventLines(opts, { timeZone, today, dtstamp, emitEmptyNotice: true, style }, eventLines);
 
         const compactSummary = formatCompactWeek(opts.days);
-        const calDesc = `${meta.name} opening hours${compactSummary ? ` (${compactSummary})` : ""} — shown as Free. ${meta.holidayPolicyNote}`;
+        const calDesc = `${meta.name} opening hours${compactSummary ? ` (${compactSummary})` : ""}`;
         const calName = escapeText(clean(opts.calName).slice(0, 120) || `${meta.name} — Hours`);
 
         const lines = [
@@ -1753,6 +2042,7 @@
             "PRODID:-//9-5.app//9-5//EN",
             "CALSCALE:GREGORIAN",
             "METHOD:PUBLISH",
+            `UID:cal-${meta.uidHash}${style === "allday" ? "-ad" : ""}@9-5.app`,
             `NAME:${calName}`,
             `X-WR-CALNAME:${calName}`,
             `DESCRIPTION:${escapeText(calDesc)}`,
@@ -1765,18 +2055,31 @@
         if (opts.refresh && REFRESH_RE.test(opts.refresh)) {
             lines.push(`REFRESH-INTERVAL;VALUE=DURATION:${opts.refresh}`, `X-PUBLISHED-TTL:${opts.refresh}`);
         }
-        const vtzLines = buildVtimezone(timeZone, today.y);
-        if (vtzLines.length) lines.push(...vtzLines);
+        if (style !== "allday") {
+            const vtzLines = buildVtimezone(timeZone, today.y);
+            if (vtzLines.length) lines.push(...vtzLines);
+        }
         lines.push(...eventLines, "END:VCALENDAR");
         return lines.map(foldLine).join("\r\n") + "\r\n";
     }
 
     /**
      * Build a single combined RFC 5545 .ics calendar for multiple places (up to 8).
-     * Deduplicates VTIMEZONE blocks across places and emits VEVENTs directly with a single fold pass.
+     * Deduplicates places & VTIMEZONE blocks across places and emits VEVENTs directly with a single fold pass.
      */
     function buildBundleIcs(opts) {
-        const places = Array.isArray(opts.places) ? opts.places.slice(0, 8) : [];
+        const rawPlaces = Array.isArray(opts.places) ? opts.places : [];
+        const seenPlaceKeys = new Set();
+        const places = [];
+        for (const p of rawPlaces) {
+            if (!p || typeof p !== "object") continue;
+            const pk = String(p.key || `${clean(p.name)}|${clean(p.address)}`);
+            if (seenPlaceKeys.has(pk)) continue;
+            seenPlaceKeys.add(pk);
+            places.push(p);
+            if (places.length >= 8) break;
+        }
+        const style = opts.style === "allday" ? "allday" : "blocks";
         if (places.length === 1) {
             const p = places[0];
             return buildIcs({
@@ -1788,6 +2091,7 @@
                 now: opts.now,
                 refresh: opts.refresh,
                 holidays: opts.holidays,
+                style,
             });
         }
         const now = opts.now || new Date();
@@ -1797,7 +2101,8 @@
             || (isValidTimeZone(opts.timeZone) ? opts.timeZone : "UTC");
         const safeFeedUrl = sanitizeHttpsUrl(opts.feedUrl);
         const placeNames = places.map((p) => clean(p.name)).filter(Boolean);
-        const calDesc = `Opening hours for ${placeNames.join(", ") || "saved places"} (shown as Free).`;
+        const calDesc = `Opening hours for ${placeNames.join(", ") || "saved places"}`;
+        const bundleUid = hash([...seenPlaceKeys].sort().join("|") || calLabel);
 
         const lines = [
             "BEGIN:VCALENDAR",
@@ -1805,6 +2110,7 @@
             "PRODID:-//9-5.app//9-5//EN",
             "CALSCALE:GREGORIAN",
             "METHOD:PUBLISH",
+            `UID:bundle-${bundleUid}${style === "allday" ? "-ad" : ""}@9-5.app`,
             `NAME:${escapeText(calLabel)}`,
             `X-WR-CALNAME:${escapeText(calLabel)}`,
             `DESCRIPTION:${escapeText(calDesc)}`,
@@ -1829,13 +2135,13 @@
                 today = localToday(now, tz);
                 todayByTz.set(tz, today);
             }
-            if (tz !== "UTC" && !seenTz.has(tz)) {
+            if (style !== "allday" && tz !== "UTC" && !seenTz.has(tz)) {
                 seenTz.add(tz);
                 lines.push(...buildVtimezone(tz, today.y));
             }
             appendPlaceEventLines(
                 { ...p, siteUrl: opts.siteUrl || p.siteUrl, feedUrl: opts.feedUrl, holidays: opts.holidays },
-                { timeZone: tz, today, dtstamp, emitEmptyNotice: true },
+                { timeZone: tz, today, dtstamp, emitEmptyNotice: true, style },
                 eventsOut,
             );
         }
@@ -1849,6 +2155,7 @@
                 feedUrl: opts.feedUrl,
                 now,
                 refresh: opts.refresh,
+                style,
             });
         }
 

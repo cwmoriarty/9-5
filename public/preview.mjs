@@ -39,10 +39,10 @@ export function rangeLabel(start, end) {
     return `${longTime(start)} – ${longTime(end)}`;
 }
 
-export function allDayLabel(ranges) {
-    if (ranges === undefined || ranges === null) return "Hours not listed";
+export function allDayLabel(ranges, { compact = false } = {}) {
+    if (ranges === undefined || ranges === null) return compact ? "—" : "Hours not listed";
     if (ranges.length === 0) return "Closed";
-    if (ranges.length === 1 && ranges[0].start === 0 && ranges[0].end === 1440) return "Open 24 hours";
+    if (ranges.length === 1 && ranges[0].start === 0 && ranges[0].end === 1440) return compact ? "24h" : "Open 24 hours";
     return ranges.map((r) => `${shortTime(r.start)}–${shortTime(r.end)}`).join(", ");
 }
 
@@ -210,6 +210,7 @@ export function openStatus(days, weekday, minutes) {
 }
 
 const FRACTIONAL_OFFSET_TZ = {
+    "-570": "Pacific/Marquesas",
     "-210": "America/St_Johns",
     "-150": "America/St_Johns",
     "210": "Asia/Tehran",
@@ -217,6 +218,7 @@ const FRACTIONAL_OFFSET_TZ = {
     "330": "Asia/Kolkata",
     "345": "Asia/Kathmandu",
     "390": "Asia/Yangon",
+    "525": "Australia/Eucla",
     "570": "Australia/Adelaide",
     "630": "Australia/Adelaide",
     "765": "Pacific/Chatham",

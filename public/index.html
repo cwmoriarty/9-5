@@ -5,22 +5,23 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
   <meta name="color-scheme" content="light dark">
+  <script src="./theme.js?v=18"></script>
   <meta name="theme-color" content="#f5f0e6" media="(prefers-color-scheme: light)">
   <meta name="theme-color" content="#151412" media="(prefers-color-scheme: dark)">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-eval' 'wasm-unsafe-eval' blob: https://cdn.apple-mapkit.com https://*.apple-mapkit.com https://unpkg.com/leaflet@1.9.4/ https://static.cloudflareinsights.com; style-src 'self' 'unsafe-inline' https://cdn.apple-mapkit.com https://*.apple-mapkit.com https://unpkg.com/leaflet@1.9.4/; img-src 'self' data: blob: https://*.apple-mapkit.com https://*.ls.apple.com https://tile.openstreetmap.org https://unpkg.com/leaflet@1.9.4/; font-src 'self' https://*.apple-mapkit.com; connect-src 'self' blob: https://*.apple-mapkit.com https://*.ls.apple.com https://nominatim.openstreetmap.org https://overpass-api.de https://overpass.private.coffee https://overpass.kumi.systems https://9-5.app https://cloudflareinsights.com; worker-src 'self' blob: https://*.apple-mapkit.com; frame-src https://*.apple-mapkit.com; object-src 'none'; base-uri 'self'; form-action 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-eval' 'wasm-unsafe-eval' blob: https://cdn.apple-mapkit.com https://*.apple-mapkit.com https://unpkg.com/leaflet@1.9.4/ https://static.cloudflareinsights.com; style-src 'self' 'unsafe-inline' https://cdn.apple-mapkit.com https://*.apple-mapkit.com https://unpkg.com/leaflet@1.9.4/; img-src 'self' data: blob: https://*.apple-mapkit.com https://*.ls.apple.com https://tile.openstreetmap.org https://unpkg.com/leaflet@1.9.4/; font-src 'self' https://*.apple-mapkit.com; connect-src 'self' blob: https://*.apple-mapkit.com https://*.ls.apple.com https://nominatim.openstreetmap.org https://overpass-api.de https://overpass.private.coffee https://9-5.app https://cloudflareinsights.com; worker-src 'self' blob: https://*.apple-mapkit.com; frame-src https://*.apple-mapkit.com; object-src 'none'; base-uri 'self'; form-action 'none'">
   <link rel="preconnect" href="https://cdn.apple-mapkit.com" crossorigin>
   <link rel="preload" href="https://cdn.apple-mapkit.com/mk/5.x.x/mapkit.core.js" as="script" crossorigin>
-  <link rel="modulepreload" href="./app.mjs?v=16">
-  <link rel="modulepreload" href="./preview.mjs?v=16">
+  <link rel="modulepreload" href="./app.mjs?v=18">
+  <link rel="modulepreload" href="./preview.mjs?v=18">
   <link rel="canonical" href="https://9-5.app/">
   <link rel="manifest" href="./manifest.webmanifest">
   <link rel="icon" href="./favicon.svg" type="image/svg+xml">
   <link rel="icon" href="./favicon.ico" sizes="32x32">
   <link rel="apple-touch-icon" href="./apple-touch-icon.png">
   <title>9–5 — Opening Hours Calendar</title>
-  <meta name="description" content="Pick any place on the map and add its weekly opening hours to Apple Calendar, Google Calendar, or Outlook without blocking your schedule.">
+  <meta name="description" content="Opening hours on your calendar without blocking your time. Works with Apple Calendar, Google Calendar, and Outlook.">
   <meta property="og:title" content="9–5 — Opening Hours Calendar">
-  <meta property="og:description" content="Add opening hours for any place to Apple Calendar, Google Calendar, or Outlook as Free weekly events.">
+  <meta property="og:description" content="Opening hours on your calendar without blocking your time. Works with Apple Calendar, Google Calendar, and Outlook.">
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://9-5.app/">
   <meta property="og:image" content="https://9-5.app/og-card.png?v=11">
@@ -28,20 +29,32 @@
   <meta property="og:image:height" content="630">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="9–5 — Opening Hours Calendar">
-  <meta name="twitter:description" content="Add opening hours for any place to Apple Calendar, Google Calendar, or Outlook as Free weekly events.">
+  <meta name="twitter:description" content="Opening hours on your calendar without blocking your time.">
   <meta name="twitter:image" content="https://9-5.app/og-card.png?v=11">
-  <link rel="stylesheet" href="./app.css?v=16">
-  <script defer src="./hourscal.js?v=16"></script>
+  <link rel="stylesheet" href="./app.css?v=18">
+  <script defer src="./hourscal.js?v=18"></script>
 </head>
 
 <body>
+  <button type="button" id="themeToggleBtn" class="locate-btn theme-toggle" title="Switch to dark mode">
+    <svg class="icon-moon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/>
+    </svg>
+    <svg class="icon-sun" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <circle cx="12" cy="12" r="4"/>
+      <path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/>
+    </svg>
+    <span class="label-to-dark visually-hidden">Switch to dark mode</span>
+    <span class="label-to-light visually-hidden">Switch to light mode</span>
+  </button>
+
   <div class="split">
     <main class="centered">
       <header class="site-header">
         <div class="masthead">
           <div class="brand-row">
             <h1><span class="wordmark">9–5</span></h1>
-            <p class="tagline">Opening hours on your calendar, marked Free.</p>
+            <p class="tagline">Opening hours on your calendar without blocking your time</p>
           </div>
           <div class="location-bar">
             <span class="location-prefix">Hours for</span>
@@ -56,27 +69,27 @@
           <p id="placeLocalTime" class="place-local-time" hidden></p>
           <div id="placeContacts" class="place-contacts" aria-label="Contact links">
             <a id="placePhoneLink" class="contact-link" href="tel:+19789220042">
-              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7A2 2 0 0 1 22 16.92z"/>
               </svg>
               <span id="placePhoneText">+1 (978) 922-0042</span>
             </a>
             <a id="placeIgLink" class="contact-link" href="https://www.instagram.com/atomiccafebeverly/" target="_blank" rel="noopener">
-              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <rect x="2" y="2" width="20" height="20" rx="5" ry="5"/>
                 <path d="M16 11.37A4 4 0 1 1 12.63 8 4 4 0 0 1 16 11.37z"/>
                 <line x1="17.5" y1="6.5" x2="17.51" y2="6.5"/>
               </svg>
               <span>Instagram</span>
             </a>
-            <a id="placeFbLink" class="contact-link" href="" target="_blank" rel="noopener" hidden>
-              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <a id="placeFbLink" class="contact-link" target="_blank" rel="noopener" hidden>
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M18 2h-3a5 5 0 0 0-5 5v3H7v4h3v8h4v-8h3l1-4h-4V7a1 1 0 0 1 1-1h3z"/>
               </svg>
               <span>Facebook</span>
             </a>
             <a id="placeWebLink" class="contact-link" href="https://www.atomicafe.com/" target="_blank" rel="noopener">
-              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <circle cx="12" cy="12" r="10"/>
                 <path d="M2 12h20"/>
                 <path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/>
@@ -87,7 +100,7 @@
         </div>
         <div class="week-hours-wrap">
           <button type="button" id="weekHoursToggle" class="week-hours-toggle" aria-expanded="false" aria-controls="weekHours">
-            <span id="weekHoursCompact">Mon–Fri 7 AM–6 PM · Sat 8 AM–6 PM · Sun 8 AM–5 PM</span>
+            <span id="weekHoursCompact">Mon–Fri 7&#160;AM–6&#160;PM · Sat 8&#160;AM–6&#160;PM · Sun 8&#160;AM–5&#160;PM</span>
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="m6 9 6 6 6-6"/>
             </svg>
@@ -104,19 +117,19 @@
         </div>
       </header>
 
-      <section class="cal-sheet" tabindex="-1" aria-label="Weekly opening hours preview">
+      <section id="calSheet" class="cal-sheet" tabindex="-1" aria-label="Weekly opening hours preview">
         <div class="cal-toolbar">
           <div class="cal-toolbar-left">
             <svg class="cal-mark" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <rect x="3" y="4" width="18" height="18" rx="2"/>
               <path d="M16 2v4M8 2v4M3 10h18"/>
             </svg>
-            <span id="calMonthTitle" class="cal-month-title">Calendar</span>
+            <span id="calMonthTitle" class="cal-month-title" aria-live="polite">Calendar</span>
           </div>
           <div class="cal-toolbar-right">
             <div class="cal-nav-group" role="group" aria-label="Date navigation">
-              <button type="button" id="prevDaysBtn" class="cal-nav-btn" aria-label="Previous week" disabled>‹</button>
-              <button type="button" id="todayBtn" class="cal-nav-btn" disabled>Today</button>
+              <button type="button" id="prevDaysBtn" class="cal-nav-btn" aria-label="Previous week" aria-disabled="true">‹</button>
+              <button type="button" id="todayBtn" class="cal-nav-btn" aria-disabled="true">Today</button>
               <button type="button" id="nextDaysBtn" class="cal-nav-btn" aria-label="Next week">›</button>
             </div>
           </div>
@@ -126,7 +139,7 @@
           <div class="cal-scroll-inner">
             <div class="cal-header-row" id="calHeaderRow"></div>
             <div class="cal-allday-row" id="calAllDayRow"></div>
-            <div class="cal-body">
+            <div class="cal-body" id="calBody">
               <div class="cal-time-gutter" id="calGutter" aria-hidden="true"></div>
               <div class="cal-days-grid" id="calDaysGrid"></div>
             </div>
@@ -135,15 +148,18 @@
 
         <div class="cal-options-bar">
           <div class="cal-toggles">
-            <label class="toggle-check" for="optSample">
-              <input type="checkbox" id="optSample">
-              <span>Sample events</span>
+            <label class="cal-select-wrap" for="optStyle">
+              <span>Style</span>
+              <select id="optStyle" class="cal-select">
+                <option value="blocks">Timed</option>
+                <option value="allday">All-day</option>
+              </select>
             </label>
             <label class="cal-select-wrap" for="optHolidays">
               <span>Holidays</span>
               <select id="optHolidays" class="cal-select">
-                <option value="">Regular hours</option>
-                <option value="none" id="optHolidaysNone" hidden>Ignore OSM holidays</option>
+                <option value="" id="optHolidaysDefault">Regular hours</option>
+                <option value="none" id="optHolidaysNone" hidden>Ignore public holidays</option>
                 <option value="major">US major (6)</option>
                 <option value="us">US federal (11)</option>
                 <option value="ca">Canada</option>
@@ -151,27 +167,31 @@
                 <option value="eu">EU public holidays</option>
               </select>
             </label>
+            <label class="toggle-check" for="optSample">
+              <input type="checkbox" id="optSample">
+              <span>Sample events</span>
+            </label>
           </div>
-          <span class="free-badge">Free · Repeats weekly</span>
+          <span class="free-badge">Won't block meetings · Weekly</span>
         </div>
       </section>
 
       <div id="subscribeButtons" class="subscribe-buttons" data-platform="apple">
-        <a id="appleCalBtn" class="btn-cal btn-apple" href="">
+        <a id="appleCalBtn" class="btn-cal btn-apple">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <rect x="3" y="4" width="18" height="18" rx="2"/>
             <path d="M16 2v4M8 2v4M3 10h18M9 16l2 2 4-4"/>
           </svg>
           <span>Apple Calendar</span>
         </a>
-        <a id="googleCalBtn" class="btn-cal btn-google" href="" target="_blank" rel="noopener">
+        <a id="googleCalBtn" class="btn-cal btn-google" target="_blank" rel="noopener">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <rect x="3" y="4" width="18" height="18" rx="2"/>
             <path d="M16 2v4M8 2v4M3 10h18M12 14v4M10 16h4"/>
           </svg>
           <span>Google Calendar</span>
         </a>
-        <a id="outlookCalBtn" class="btn-cal btn-outlook" href="" target="_blank" rel="noopener">
+        <a id="outlookCalBtn" class="btn-cal btn-outlook" target="_blank" rel="noopener">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <rect x="3" y="4" width="18" height="18" rx="2"/>
             <path d="M16 2v4M8 2v4M3 10h18M8 14h8M8 18h5"/>
@@ -205,21 +225,21 @@
         <button type="button" id="shareLinkBtn" class="text-action">Share link</button>
         <button type="button" id="showUrlAction" class="text-action">Copy feed URL</button>
         <button type="button" id="editHoursBtn" class="text-action">Edit hours</button>
-        <a id="downloadIcsLink" href="" download="hours.ics">Download .ics</a>
-        <a id="mapsLink" href="" target="_blank" rel="noopener">Google Maps</a>
+        <a id="downloadIcsLink" download="hours.ics">Download .ics</a>
+        <a id="mapsLink" target="_blank" rel="noopener">Google Maps</a>
       </div>
 
-      <section id="bundleBar" class="bundle-bar" aria-label="Bundled places" hidden>
+      <section id="bundleBar" class="bundle-bar" data-platform="apple" aria-label="Bundled places" hidden>
         <div class="bundle-head">
           <div class="bundle-title-group">
             <span id="bundleTitle" class="bundle-title">Bundle</span>
             <label for="bundleNameInput" class="visually-hidden">Bundle name</label>
-            <input type="text" id="bundleNameInput" class="bundle-name-input" maxlength="80" placeholder="Name bundle…" spellcheck="false">
+            <input type="text" id="bundleNameInput" class="bundle-name-input" maxlength="80" placeholder="Name bundle" spellcheck="false">
           </div>
           <div class="bundle-actions">
-            <a id="bundleAppleBtn" class="bundle-btn bundle-btn-primary" href="">Apple</a>
-            <a id="bundleGoogleBtn" class="bundle-btn" href="" target="_blank" rel="noopener">Google</a>
-            <a id="bundleOutlookBtn" class="bundle-btn" href="" target="_blank" rel="noopener">Outlook</a>
+            <a id="bundleAppleBtn" class="bundle-btn bundle-btn-apple">Apple</a>
+            <a id="bundleGoogleBtn" class="bundle-btn bundle-btn-google" target="_blank" rel="noopener">Google</a>
+            <a id="bundleOutlookBtn" class="bundle-btn bundle-btn-outlook" target="_blank" rel="noopener">Outlook</a>
             <button type="button" id="bundleCopyBtn" class="bundle-btn">Copy URL</button>
             <button type="button" id="bundleShareBtn" class="bundle-btn">Share</button>
             <button type="button" id="bundleDownloadBtn" class="bundle-btn">.ics</button>
@@ -232,19 +252,19 @@
       <div id="actionNote" class="place-subline action-note" role="status"></div>
 
       <footer class="libleft">
-        <div>👨‍💻 <a href="https://cwmoriarty.com">cwmoriarty.com</a> <span aria-hidden="true">·</span> <a href="https://addons.mozilla.org/en-US/firefox/addon/9-5/" target="_blank" rel="noopener">Extension</a> <span aria-hidden="true">·</span> <a href="https://cwmoriarty.com/privacy/" target="_blank" rel="noopener">Privacy</a> <span aria-hidden="true">·</span> Hours: <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a> &amp; <a href="https://legal.here.com/terms" target="_blank" rel="noopener">HERE Maps</a></div>
+        <div>👨‍💻 <a href="https://cwmoriarty.com">cwmoriarty.com</a> <span aria-hidden="true">·</span> <a href="https://addons.mozilla.org/en-US/firefox/addon/9-5/" target="_blank" rel="noopener">Extension</a> <span aria-hidden="true">·</span> <a href="https://cwmoriarty.com/privacy/" target="_blank" rel="noopener">Privacy</a> <span aria-hidden="true">·</span> Hours: <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a> &amp; <a href="https://legal.here.com/terms" target="_blank" rel="noopener">HERE Maps</a><span id="googleAttr" hidden> · Google</span></div>
       </footer>
     </main>
 
     <aside class="map-pane" aria-label="Map">
       <div class="map-search">
         <search class="map-search-box">
-          <label for="placeSearchInput" class="visually-hidden">Search for a place or paste a Maps link</label>
+          <label for="placeSearchInput" class="visually-hidden">Search a place or Maps link</label>
           <input
             type="search"
             id="placeSearchInput"
             class="search-input"
-            placeholder="Search a place or paste a Maps link…"
+            placeholder="Search a place or Maps link"
             autocomplete="off"
             spellcheck="false"
             role="combobox"
@@ -252,7 +272,10 @@
             aria-autocomplete="list"
             aria-controls="placeSearchResults"
           >
-          <ul id="placeSearchResults" class="search-results" role="listbox" aria-label="Matching places" hidden></ul>
+          <div id="searchPopup" class="search-popup" hidden>
+            <ul id="placeSearchResults" class="search-results" role="listbox" aria-label="Matching places" hidden></ul>
+            <div id="searchEmpty" class="search-empty" hidden></div>
+          </div>
           <span id="searchLive" class="visually-hidden" role="status" aria-live="polite"></span>
         </search>
         <button type="button" id="locateBtn" class="locate-btn" aria-label="Center map on my location" title="My location">
@@ -271,8 +294,8 @@
         </button>
       </div>
       <div id="map"></div>
-      <div id="mapStatus" class="map-status" role="status" aria-live="polite">
-        <span id="mapStatusText">Click any place on the map, or search above</span>
+      <div id="mapStatus" class="map-status" role="status" aria-live="polite" hidden>
+        <span id="mapStatusText"></span>
       </div>
       <p id="mapNotice" class="map-notice" hidden></p>
     </aside>
@@ -289,7 +312,7 @@
     <dl id="inspectorDesc" class="inspector-hours" aria-label="Weekly opening hours"></dl>
     <div class="inspector-meta">
       <span id="inspectorHoliday"></span>
-      <span>Free</span>
+      <span>Doesn't block schedule</span>
     </div>
   </dialog>
 
@@ -309,7 +332,7 @@
       </label>
       <label class="editor-field" for="edPlaceHours">
         <span>Hours</span>
-        <textarea id="edPlaceHours" rows="4" spellcheck="false" placeholder="Mo-Fr 09:00-17:00; Sa 10:00-14:00"></textarea>
+        <textarea id="edPlaceHours" rows="7" spellcheck="false" placeholder="Monday, 9 AM to 5 PM&#10;Mo-Fr 09:00-17:00"></textarea>
       </label>
       <label class="editor-field" for="edPlaceTz">
         <span>Time zone</span>
@@ -324,7 +347,7 @@
     </form>
   </dialog>
 
-  <script type="module" src="./app.mjs?v=16"></script>
+  <script type="module" src="./app.mjs?v=18"></script>
 </body>
 
 </html>

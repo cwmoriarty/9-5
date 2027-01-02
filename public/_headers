@@ -5,6 +5,9 @@
   Referrer-Policy: strict-origin-when-cross-origin
   Permissions-Policy: camera=(), microphone=(), payment=(), usb=(), geolocation=(self)
 
+/theme.js
+  Cache-Control: public, max-age=31536000, immutable
+
 /app.css
   Cache-Control: public, max-age=31536000, immutable
 

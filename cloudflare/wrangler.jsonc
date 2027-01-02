@@ -33,8 +33,27 @@
         "limit": 60,
         "period": 60
       }
+    },
+    {
+      "name": "SOCIAL_LIMITER",
+      "namespace_id": "1002",
+      "simple": {
+        "limit": 20,
+        "period": 60
+      }
+    },
+    {
+      "name": "HINT_LIMITER",
+      "namespace_id": "1003",
+      "simple": {
+        "limit": 10,
+        "period": 60
+      }
     }
   ],
+  "triggers": {
+    "crons": ["0 4 * * *"]
+  },
   "observability": {
     "enabled": true,
     "redact_query_string": true,

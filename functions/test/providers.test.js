@@ -51,13 +51,14 @@ test("parseHereOpeningHours handles overnight hours, multiple blocks, and empty 
     ]);
     assert.deepEqual(multi[1], [{ start: 540, end: 1020 }]);
 
-    // P1D, PT23H59M59S, spaces in BYDAY, and skipping seasonal BYMONTH rules
+    // P1D, PT23H59M, PT23H59M59S, spaces in BYDAY, and skipping seasonal/monthly/ordinal rules
     const edgeHere = parseHereOpeningHours([
         {
             structured: [
                 { start: "T000000", duration: "P1D", recurrence: "FREQ:DAILY;BYDAY:MO, TU" },
-                { start: "T000000", duration: "PT23H59M59S", recurrence: "FREQ:DAILY;BYDAY:WE" },
+                { start: "T000000", duration: "PT23H59M", recurrence: "FREQ:DAILY;BYDAY:WE" },
                 { start: "T090000", duration: "PT08H00M", recurrence: "FREQ:YEARLY;BYMONTH:7;BYDAY:TH" },
+                { start: "T090000", duration: "PT08H00M", recurrence: "FREQ:MONTHLY;BYDAY:1FR" },
             ],
         },
     ]);
@@ -65,6 +66,7 @@ test("parseHereOpeningHours handles overnight hours, multiple blocks, and empty 
     assert.deepEqual(edgeHere[2], [{ start: 0, end: 1440 }]);
     assert.deepEqual(edgeHere[3], [{ start: 0, end: 1440 }]);
     assert.deepEqual(edgeHere[4], []); // seasonal July-only rule skipped
+    assert.deepEqual(edgeHere[5], []); // monthly 1st-Friday rule skipped
 });
 
 test("nameMatches rejects nearby different businesses and matches accented or non-Latin names", () => {

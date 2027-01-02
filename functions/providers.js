@@ -45,12 +45,14 @@ function parseHereOpeningHours(openingHours) {
                 if (!dm) continue;
                 durMin = Number(dm[1] || 0) * 60 + Number(dm[2] || 0) + (Number(dm[3] || 0) >= 30 ? 1 : 0);
             }
-            if (!sm || durMin <= 0) continue;
+            if (!sm || durMin <= 0 || durMin > 1440) continue;
             const start = Number(sm[1]) * 60 + Number(sm[2]);
+            if (start < 0 || start >= 1440) continue;
+            if (start === 0 && durMin === 1439) durMin = 1440;
 
             const rec = String(rule.recurrence || "");
-            // Skip seasonal month-scoped rules rather than applying them year-round.
-            if (/BYMONTH[:=]/i.test(rec) || /FREQ[:=]YEARLY/i.test(rec)) continue;
+            // Skip seasonal, monthly, or ordinal (e.g. 1MO, -1FR) rules rather than applying them every week.
+            if (/BYMONTH[:=]|FREQ[:=](?:YEARLY|MONTHLY)|BYMONTHDAY[:=]|BYSETPOS[:=]|BYDAY[:=][^;]*[+-]?\d/i.test(rec)) continue;
             const bydayMatch = /BYDAY[:=]([A-Z,\s]+)/i.exec(rec);
             const dayIndices = bydayMatch
                 ? bydayMatch[1].toUpperCase().split(",").map((tok) => BYDAY_MAP[tok.trim()]).filter((n) => n !== undefined)

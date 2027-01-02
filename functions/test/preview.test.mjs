@@ -41,7 +41,9 @@ test("all-day labels", () => {
     assert.equal(allDayLabel(BEVERLY[0]), "Closed");
     assert.equal(allDayLabel(BEVERLY[1]), "9:30a–6p");
     assert.equal(allDayLabel(undefined), "Hours not listed");
+    assert.equal(allDayLabel(undefined, { compact: true }), "—");
     assert.equal(allDayLabel([{ start: 0, end: 1440 }]), "Open 24 hours");
+    assert.equal(allDayLabel([{ start: 0, end: 1440 }], { compact: true }), "24h");
 });
 
 test("sample events split the column with overlapping open hours", () => {

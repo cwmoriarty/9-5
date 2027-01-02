@@ -126,17 +126,33 @@ test("clientIp rejects spoofed CF-Connecting-IP and Fastly-Client-Ip on direct o
     assert.equal(wrl.allowCost("ip1", 2, 200), true);
 });
 
-test("getOrFetch supports dynamic per-value TTLs so Google results never cache for 7 days", async () => {
+test("getOrFetch supports dynamic per-value TTLs and ttl=0 skips caching (Google ToS compliance)", async () => {
     const cache = new TtlCache(8);
     const inflight = new Map();
     const res = await getOrFetch(
         cache,
         inflight,
         "k1",
-        (v) => (v.source === "google" ? 500 : 60000),
+        (v) => (v.source === "google" ? 0 : 60000),
         async () => ({ source: "google", name: "Test" }),
     );
     assert.equal(res.name, "Test");
-    const entry = cache.map.get("k1");
-    assert.ok(entry && entry.expires - Date.now() <= 600);
+    assert.equal(cache.map.get("k1"), undefined);
+
+    // International Google Maps origins are allowed for the browser extension
+    const { _test } = require("../index");
+    for (const origin of ["https://www.google.co.uk", "https://www.google.ca", "https://www.google.co.jp", "https://www.google.co.nz"]) {
+        assert.ok(_test.ALLOWED_RESOLVE_ORIGINS.has(origin), `missing origin ${origin}`);
+    }
+    // Google-sourced ICS infers timeZone from coords while omitting Google GEO/Apple Maps links (ToS §3.2.3(c)/(f))
+    const gIcs = _test.detailsToIcs({
+        id: "ChIJpYzGhB8U44kRyEwhZcWP73M",
+        displayName: { text: "Test Cafe" },
+        formattedAddress: "1 Main St, Beverly, MA",
+        location: { latitude: 42.55, longitude: -70.88 },
+        regularOpeningHours: { periods: [{ open: { day: 1, hour: 9, minute: 0 }, close: { day: 1, hour: 17, minute: 0 } }] },
+    }, new Date("2026-11-29T19:46:00Z")).replace(/\r\n /g, "");
+    assert.match(gIcs, /X-WR-TIMEZONE:America\/New_York\r\n/);
+    assert.doesNotMatch(gIcs, /\r\nGEO:/);
+    assert.doesNotMatch(gIcs, /maps\.apple\.com/);
 });
