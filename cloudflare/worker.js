@@ -854,7 +854,7 @@ function isExpandableMapsUrl(rawUrl) {
         if (u.username || u.password || u.port) return false;
         const host = u.hostname.toLowerCase();
         if (host === "maps.app.goo.gl" || host === "maps.apple") return true;
-        if (host === "goo.gl" && u.pathname.startsWith("/maps")) return true;
+        if (host === "goo.gl" && (u.pathname === "/maps" || u.pathname.startsWith("/maps/"))) return true;
         if (host === "maps.apple.com") return true;
         return false;
     } catch {
@@ -866,6 +866,7 @@ function isAllowedExpandedMapsUrl(rawUrl) {
     try {
         const u = new URL(rawUrl);
         if (u.protocol !== "https:" && u.protocol !== "http:") return false;
+        if (u.username || u.password || u.port) return false;
         const host = u.hostname.toLowerCase();
         return host === "maps.apple.com"
             || host === "maps.apple"

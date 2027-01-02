@@ -140,7 +140,7 @@ test("9-5 Worker enforces SSRF allowlist, removes custom/bundle routes, serves w
     HINT_LIMITER: { limit: async () => ({ success: false }) },
   };
 
-  // Reject non-Maps URLs on /hours/expand-link (SSRF protection)
+  // Reject non-Maps URLs and non-/maps/ goo.gl prefixes on /hours/expand-link (SSRF protection)
   const ssrfRes = await worker.fetch(
     new Request("https://9-5.app/hours/expand-link?url=https%3A%2F%2F169.254.169.254%2Flatest%2Fmeta-data", {
       headers: { Origin: "https://9-5.app" },
@@ -149,6 +149,41 @@ test("9-5 Worker enforces SSRF allowlist, removes custom/bundle routes, serves w
     noopCtx
   );
   assert.equal(ssrfRes.status, 400);
+
+  const prefixRes = await worker.fetch(
+    new Request("https://9-5.app/hours/expand-link?url=https%3A%2F%2Fgoo.gl%2Fmapsfoo", {
+      headers: { Origin: "https://9-5.app" },
+    }),
+    env,
+    noopCtx
+  );
+  assert.equal(prefixRes.status, 400);
+
+  // Stop following redirects that introduce userinfo or non-default ports
+  const origFetch = globalThis.fetch;
+  try {
+    let calls = 0;
+    globalThis.fetch = async () => {
+      calls += 1;
+      return new Response(null, {
+        status: 302,
+        headers: { Location: "https://user:pass@maps.google.com:8443/maps" },
+      });
+    };
+    const redirRes = await worker.fetch(
+      new Request("https://9-5.app/hours/expand-link?url=https%3A%2F%2Fmaps.app.goo.gl%2Fabc", {
+        headers: { Origin: "https://9-5.app" },
+      }),
+      env,
+      noopCtx
+    );
+    assert.equal(redirRes.status, 200);
+    assert.equal(calls, 1);
+    const body = await redirRes.json();
+    assert.equal(body.url, "https://maps.app.goo.gl/abc");
+  } finally {
+    globalThis.fetch = origFetch;
+  }
 
   // Reject /hours/expand-link without Origin/Referer/Sec-Fetch-Site
   const noOrigExpand = await worker.fetch(
